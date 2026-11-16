@@ -3328,7 +3328,80 @@ $('#mReset').onclick = async () => {
   toast(im.look && camLookOn ? (im.lookSrc === 'camera' ? '已重設為相機寫入的設定' : '已重設為相機 JPEG 的色調') : '已重設這張照片', 5000, { action: { label: '復原', fn: undo } });
 };
 $('#mExportPresets').onclick = () => download(new Blob([JSON.stringify({ app: 'RAW Editor', presets: userPresets }, null, 1)], { type: 'application/json' }), 'raw-editor-presets.json');
-$('#mImportPresets').onclick = () => { const inp = el('input', { type: 'file', accept: '.json' }); inp.onchange = async () => { try { const j = JSON.parse(await inp.files[0].text()); const list = j.presets || (Array.isArray(j) ? j : null); if (!list) throw new Error('格式不符'); for (const p of list) if (p && p.name && p.p) userPresets.push(p); saveUserPresets(); renderPresetGrid(); toast('已匯入 ' + list.length + ' 個預設集'); } catch (e) { toast('匯入失敗：' + e.message); } }; inp.click(); };
+// ---------- Lightroom presets (.xmp, .lrtemplate, or a .dng that carries the settings) as user presets ----------
+// The files are only read as text: the crs: settings of the XMP packet, or the fields of the .lrtemplate table (never run).
+// Slider values are converted with the factors of the built-in recipes (PRESETS.md). Not convertible: a profile's colour tables
+// (crs:Look / LookTable / RGBTable, binary data that belongs to Adobe's profiles), an absolute white balance in kelvin (it is the
+// source photo's), crop, lens profile, sharpening / noise reduction and local corrections.
+function lrSettingsFromText(t, fileName) {
+  const cs = {}, lists = {}; let name = '', look = false;
+  const pairs = a => { const v = a.map(parseFloat).filter(isFinite), o = []; for (let i = 0; i + 1 < v.length; i += 2) o.push([v[i], v[i + 1]]); return o; };
+  if (/^\s*s\s*=\s*\{/.test(t)) {
+    const m = /\btitle\s*=\s*"([^"]*)"/.exec(t); name = m ? m[1] : '';
+    for (const q of t.matchAll(/^\s*(\w+)\s*=\s*(?:"([^"]*)"|([-+\w.]+))\s*,?\s*$/gm)) cs[q[1]] = q[2] ?? q[3];
+    for (const q of t.matchAll(/(\w+)\s*=\s*\{([\s\d.,+-]*)\}/g)) lists[q[1]] = pairs(q[2].split(','));
+  } else {
+    let x = ''; const count = s => (s.match(/crs:/g) || []).length;
+    for (const q of t.matchAll(/<x:xmpmeta[\s\S]*?<\/x:xmpmeta>/g)) if (count(q[0]) > count(x)) x = q[0];
+    if (!x) return null;
+    look = /<crs:Look[\s>]/.test(x) || /crs:(LookTable|RGBTable)=/.test(x);
+    x = x.replace(/<crs:Look[\s>][\s\S]*?<\/crs:Look>/g, ''); // a profile's own settings are not the preset's
+    const m = /<crs:Name>\s*<rdf:Alt>\s*<rdf:li[^>]*>([^<]*)/.exec(x); name = m ? m[1] : '';
+    for (const q of x.matchAll(/<crs:(\w+)>\s*<rdf:Seq>([\s\S]*?)<\/rdf:Seq>/g)) lists[q[1]] = pairs((q[2].match(/<rdf:li>[^<]*/g) || []).flatMap(s => s.slice(8).split(',')));
+    for (const q of x.matchAll(/crs:(\w+)="([^"]*)"/g)) cs[q[1]] = q[2];
+    for (const q of x.matchAll(/<crs:(\w+)>([^<]+)<\/crs:\1>/g)) if (!(q[1] in cs)) cs[q[1]] = q[2].trim();
+  }
+  if (!('Exposure2012' in cs || 'ProcessVersion' in cs || 'Saturation' in cs)) return null;
+  name = name.replace(/&amp;/g, '&').replace(/&apos;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
+  return { cs, lists, look, name: (name || fileName.replace(/\.[^.]+$/, '')).slice(0, 60) };
+}
+function presetFromLightroom(L) {
+  const cs = L.cs, n = k => { const v = parseFloat(cs[k]); return isFinite(v) ? v : 0; }, r = (v, lo = -100, hi = 100) => clamp(Math.round(v), lo, hi), p = {}, skipped = [];
+  const set = (k, v) => { if (v) p[k] = v; }, any = a => a.some(v => v !== 0), dh = n('Dehaze');
+  set('exposure', clamp(Math.round(n('Exposure2012') * 100) / 100, -5, 5)); set('contrast', r(n('Contrast2012'))); set('highlights', r(n('Highlights2012') * 0.6)); set('shadows', r(n('Shadows2012') * 0.8));
+  set('whites', r(n('Whites2012') * 0.6)); set('blacks', r(n('Blacks2012') * 0.6)); set('temp', r(n('IncrementalTemperature'))); set('tint', r(n('IncrementalTint')));
+  set('vibrance', r(n('Vibrance'))); set('saturation', r(n('Saturation'))); set('clarity', r(n('Clarity2012'))); set('texture', r(n('Texture'))); set('dehaze', r(dh * (dh > 0 ? 0.8 : 0.5)));
+  const hsl = { h: LR_BANDS.map(b => r(n('HueAdjustment' + b) * 0.8)), s: LR_BANDS.map(b => r(n('SaturationAdjustment' + b))), l: LR_BANDS.map(b => r(n('LuminanceAdjustment' + b))) };
+  if (any([...hsl.h, ...hsl.s, ...hsl.l])) p.hsl = hsl;
+  if (/^true$/i.test(cs.ConvertToGrayscale || '') || /monochrome/i.test(cs.Treatment || '')) { p.bw = true; const mix = LR_BANDS.map(b => r(n('GrayMixer' + b))); if (any(mix)) p.bwmix = mix; }
+  const zone = (h, s, l) => ({ h: ((Math.round(n(h)) % 360) + 360) % 360, s: r(n(s) * 1.3, 0, 100), l: r(n(l)) });
+  const g = { s: zone('SplitToningShadowHue', 'SplitToningShadowSaturation', 'ColorGradeShadowLum'), m: zone('ColorGradeMidtoneHue', 'ColorGradeMidtoneSat', 'ColorGradeMidtoneLum'),
+    h: zone('SplitToningHighlightHue', 'SplitToningHighlightSaturation', 'ColorGradeHighlightLum'), g: zone('ColorGradeGlobalHue', 'ColorGradeGlobalSat', 'ColorGradeGlobalLum'), balance: r(n('SplitToningBalance')) };
+  if (['s', 'm', 'h', 'g'].some(k => g[k].s || g[k].l)) p.grade = g;
+  const curves = {};
+  for (const [k, a, b] of [['rgb', 'ToneCurvePV2012', 'ToneCurve'], ['r', 'ToneCurvePV2012Red', 'ToneCurveRed'], ['g', 'ToneCurvePV2012Green', 'ToneCurveGreen'], ['b', 'ToneCurvePV2012Blue', 'ToneCurveBlue']]) {
+    const pts = (L.lists[a] && L.lists[a].length > 1 ? L.lists[a] : L.lists[b] || []).map(q => [clamp(q[0] / 255, 0, 1), clamp(q[1] / 255, 0, 1)]).sort((x, y) => x[0] - y[0]).filter((q, i, A) => !i || q[0] > A[i - 1][0] + 1e-4);
+    if (pts.length > 1 && pts.some(q => Math.abs(q[0] - q[1]) > 0.004)) curves[k] = pts.map(q => [+q[0].toFixed(4), +q[1].toFixed(4)]);
+  }
+  if (Object.keys(curves).length) p.curves = curves;
+  const pc = { hi: r(n('ParametricHighlights')), li: r(n('ParametricLights')), da: r(n('ParametricDarks')), sh: r(n('ParametricShadows')), s1: r(n('ParametricShadowSplit') || 25, 5, 90), s2: r(n('ParametricMidtoneSplit') || 50, 10, 95), s3: r(n('ParametricHighlightSplit') || 75, 15, 98) };
+  if (pc.hi || pc.li || pc.da || pc.sh) p.pcurve = pc;
+  const cal = { shadow: r(n('ShadowTint')), rh: r(n('RedHue')), rs: r(n('RedSaturation')), gh: r(n('GreenHue')), gs: r(n('GreenSaturation')), bh: r(n('BlueHue')), bs: r(n('BlueSaturation')) };
+  if (any(Object.values(cal))) p.calib = cal;
+  if (n('PostCropVignetteAmount')) { p.vignette = r(n('PostCropVignetteAmount')); if ('PostCropVignetteMidpoint' in cs) p.vigMid = r(n('PostCropVignetteMidpoint'), 0, 100); if ('PostCropVignetteFeather' in cs) p.vigFeather = r(n('PostCropVignetteFeather'), 0, 100);
+    if ('PostCropVignetteRoundness' in cs) p.vigRound = r(n('PostCropVignetteRoundness')); if ('PostCropVignetteHighlightContrast' in cs) p.vigHi = r(n('PostCropVignetteHighlightContrast'), 0, 100); }
+  if (n('GrainAmount')) { p.grain = r(n('GrainAmount'), 0, 100); if ('GrainSize' in cs) p.grainSize = r(n('GrainSize'), 0, 100); if ('GrainFrequency' in cs) p.grainRough = r(n('GrainFrequency'), 0, 100); }
+  // sharpening and noise reduction are left to the photo: they belong to the file a preset was made on, not to its look
+  if (Object.keys(p).length) p.rel = 1;
+  if (L.look) skipped.push('look');
+  if ('Temperature' in cs && !/as shot/i.test(cs.WhiteBalance || '')) skipped.push('wb');
+  return { name: L.name, p, skipped };
+}
+async function importPresetFiles(files) {
+  let added = 0, dup = 0, bad = 0, look = 0; const have = new Set(userPresets.map(u => JSON.stringify(u.p)));
+  for (const f of files) {
+    try {
+      const t = new TextDecoder('utf-8').decode(await f.arrayBuffer()); let list = [];
+      if (/\.json$/i.test(f.name)) { const j = JSON.parse(t); list = (j.presets || (Array.isArray(j) ? j : [])).filter(q => q && q.name && q.p); if (!list.length) throw new Error('格式不符'); }
+      else { const L = lrSettingsFromText(t, f.name); if (!L) { bad++; continue; } const q = presetFromLightroom(L); if (!Object.keys(q.p).length) { bad++; continue; } if (q.skipped.includes('look')) look++; list = [{ name: q.name, p: q.p }]; }
+      for (const q of list) { const k = JSON.stringify(q.p); if (have.has(k)) { dup++; continue; } have.add(k); userPresets.push(q); added++; }
+    } catch (e) { console.error(f.name, e); bad++; }
+  }
+  saveUserPresets(); presetCat = 'user'; try { localStorage.setItem('rawedit:pcat', 'user'); } catch { } renderPresetGrid();
+  toast(`已匯入 ${added} 個預設集` + (dup ? `，${dup} 個內容重複已略過` : '') + (bad ? `，${bad} 個檔案沒有可用的設定` : '') + (look ? `；其中 ${look} 個原本搭配 Adobe 的色彩描述檔，這部分無法轉換，顏色會和 Lightroom 不同` : ''), 9000, { kind: added ? 'ok' : undefined });
+  return { added, dup, bad, look };
+}
+$('#mImportPresets').onclick = () => { const inp = el('input', { type: 'file', multiple: '' }); inp.onchange = () => { if (inp.files.length) importPresetFiles([...inp.files]); }; inp.click(); }; // .json (ours), .xmp, .lrtemplate, .dng
 $('#optCamLook').checked = camLookOn; $('#optCamLook').onchange = e => { camLookOn = e.target.checked; try { localStorage.setItem('rawedit:camlook', camLookOn ? '1' : '0'); } catch { } };
 $('#optHQ').checked = state.hq; $('#optHQ').onchange = e => { state.hq = e.target.checked; try { localStorage.setItem('rawedit:hq', state.hq ? '1' : '0'); } catch { } };
 $('#optHist').checked = state.hist; $('#optHist').onchange = e => { state.hist = e.target.checked; try { localStorage.setItem('rawedit:hist', state.hist ? '1' : '0'); } catch { } updateHistogram(); };
@@ -3437,7 +3510,7 @@ async function exportImage(im, o, prog) {
 }
 
 // ---------- boot ----------
-window.__dbg = { aiBlemish, findFaces, aiRetouch, aiLightBeam, styleToAll, refStyle, locateReference, referenceTarget, geoFromRef, curveFromPairs, cdfCurve, fitCamLUTCV, lutAt, matchStyle, styleStats, applyReference, refLuts, lutFor, saveRefLut, loadRefLut, migrateGlow, lookFromCameraSettings, lensfunFor, lensfunDB, alignJpeg, warpJpeg, fitCamLUT, cellRGB, fitCameraLook, lookStats, LOOK_KEYS, needsCamLook, clearCameraLook, hslBandW, startingParams, activeMask, smartAlpha, upgradeSubjectMask, AI, syncBrush, solveUpright, findVP, computeUpright, autoStraighten, detectSegments, uprightImage, levelAngle, horizonAngle, perspPx, mapPt, isoToCanvas, healUI, addSpotAt, detectDust, applySpotsToBuffer, refreshSpotSource, autoTone, profileParams, PROFILES, displayedColorAt, pickColorAt, curveLUTFor, calibMatrix, wbFromRGB, autoWB, histLabel, pasteSettings, COPY_GROUPS, FILM_LUTS: typeof FILM_LUTS !== "undefined" ? FILM_LUTS : null, decodeFilmLUT, loadFilmLUTs, images, state, clone, defaultsFor, applyPreset, CurveEditor, schedulePresetThumbs, get renderer() { return renderer; }, get cur() { return CUR(); }, selectTab, setParam, commit, geometry, requestRender, exportImage, applyPresetUI, PRESETS, selectImage, undo, redo, refreshAll, updateHistogram, curveEd, decodeFile, addMask, activeMask, selectMask, strokeStart, strokeMove, isoToCanvas, canvasToIso, maskDrag, BR, uniformsFromParams, buildLensTable, get view() { return view; } };
+window.__dbg = { importPresetFiles, lrSettingsFromText, presetFromLightroom, userPresets, applyPreset, aiBlemish, findFaces, aiRetouch, aiLightBeam, styleToAll, refStyle, locateReference, referenceTarget, geoFromRef, curveFromPairs, cdfCurve, fitCamLUTCV, lutAt, matchStyle, styleStats, applyReference, refLuts, lutFor, saveRefLut, loadRefLut, migrateGlow, lookFromCameraSettings, lensfunFor, lensfunDB, alignJpeg, warpJpeg, fitCamLUT, cellRGB, fitCameraLook, lookStats, LOOK_KEYS, needsCamLook, clearCameraLook, hslBandW, startingParams, activeMask, smartAlpha, upgradeSubjectMask, AI, syncBrush, solveUpright, findVP, computeUpright, autoStraighten, detectSegments, uprightImage, levelAngle, horizonAngle, perspPx, mapPt, isoToCanvas, healUI, addSpotAt, detectDust, applySpotsToBuffer, refreshSpotSource, autoTone, profileParams, PROFILES, displayedColorAt, pickColorAt, curveLUTFor, calibMatrix, wbFromRGB, autoWB, histLabel, pasteSettings, COPY_GROUPS, FILM_LUTS: typeof FILM_LUTS !== "undefined" ? FILM_LUTS : null, decodeFilmLUT, loadFilmLUTs, images, state, clone, defaultsFor, applyPreset, CurveEditor, schedulePresetThumbs, get renderer() { return renderer; }, get cur() { return CUR(); }, selectTab, setParam, commit, geometry, requestRender, exportImage, applyPresetUI, PRESETS, selectImage, undo, redo, refreshAll, updateHistogram, curveEd, decodeFile, addMask, activeMask, selectMask, strokeStart, strokeMove, isoToCanvas, canvasToIso, maskDrag, BR, uniformsFromParams, buildLensTable, get view() { return view; } };
 buildPanels(); initDesignUI(); fitCanvas();
 if (location.protocol.startsWith('http') && 'serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => { });
 (async () => {

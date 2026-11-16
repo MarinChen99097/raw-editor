@@ -134,17 +134,23 @@ function migrateGlow(g) {
     o.amount = Math.round(g.amount < 12.5 ? g.amount * 2 : Math.min(100, 100 + 25 * Math.log2(g.amount / 100)));
   return o;
 }
+// preset.rel (an imported Lightroom preset): the tone and colour sliders are added to the photo's starting values instead of replacing
+// them. Lightroom's own rendering at 0 is already the finished picture; ours gets there through the camera look's slider values
+// (exposure +1.5 on a protected-highlights raw), which a preset's Exposure -0.5 must not wipe out.
+const REL_KEYS = ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'temp', 'tint', 'vibrance', 'saturation'];
 function applyPreset(base, preset, amount = 1) {
   const p = clone(base); const d = DEFAULTS;
   const lerp = (a, b) => a + (b - a) * amount;
   for (const k of ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'temp', 'tint', 'vibrance', 'saturation', 'clarity', 'dehaze', 'texture', 'fade', 'vignette', 'grain', 'sharpen', 'nrLum', 'nrColor'])
-    if (k in preset) p[k] = lerp(d[k], preset[k]);
-  for (const k of ['vigMid', 'vigFeather', 'grainSize', 'sharpenRadius']) if (k in preset) p[k] = preset[k];
+    if (k in preset) p[k] = preset.rel && REL_KEYS.includes(k) ? Math.max(k === 'exposure' ? -5 : -100, Math.min(k === 'exposure' ? 5 : 100, Math.round((base[k] + (preset[k] - d[k]) * amount) * 100) / 100)) : lerp(d[k], preset[k]);
+  for (const k of ['vigMid', 'vigFeather', 'vigRound', 'vigHi', 'grainSize', 'grainRough', 'sharpenRadius']) if (k in preset) p[k] = preset[k];
+  if (preset.pcurve) { p.pcurve = Object.assign({}, d.pcurve, preset.pcurve); for (const k of ['hi', 'li', 'da', 'sh']) p.pcurve[k] = Math.round(lerp(0, preset.pcurve[k] || 0)); }
+  if (preset.calib) { p.calib = {}; for (const k of Object.keys(d.calib)) p.calib[k] = Math.round(lerp(0, preset.calib[k] || 0)); }
   if ('bw' in preset) p.bw = preset.bw;
   if (preset.film) p.film = { id: preset.film.id, amount: Math.round(lerp(0, preset.film.amount ?? 100)) };
   if (preset.bwmix) p.bwmix = preset.bwmix.map((v, i) => lerp(0, v));
   if (preset.glow) { const g = migrateGlow(preset.glow); p.glow = Object.assign({}, d.glow, g, { amount: Math.round(lerp(0, g.amount || 0)) }); }
-  if (preset.hsl) for (const c of ['h', 's', 'l']) if (preset.hsl[c]) p.hsl[c] = preset.hsl[c].map(v => lerp(0, v));
+  if (preset.hsl) for (const c of ['h', 's', 'l']) if (preset.hsl[c]) p.hsl[c] = preset.hsl[c].map((v, i) => preset.rel ? Math.max(-100, Math.min(100, Math.round(base.hsl[c][i] + v * amount))) : lerp(0, v));
   if (preset.grade) { for (const r of ['s', 'm', 'h', 'g']) if (preset.grade[r]) p.grade[r] = { h: preset.grade[r].h || 0, s: lerp(0, preset.grade[r].s || 0), l: lerp(0, preset.grade[r].l || 0) }; if ('balance' in preset.grade) p.grade.balance = lerp(0, preset.grade.balance); }
   if (preset.curves) for (const c of ['rgb', 'r', 'g', 'b']) if (preset.curves[c]) {
     if (amount === 1) p.curves[c] = clone(preset.curves[c]);

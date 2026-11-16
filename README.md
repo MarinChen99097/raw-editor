@@ -129,3 +129,7 @@ LibRaw：LGPL 2.1 / CDDL 1.0（`src/vendor/`）。WebAssembly 建置來自 @colo
 ## 去除瑕疵（AI）
 
 「局部 → 修復 → 去除瑕疵（AI）」finds skin blemishes on faces and puts an ordinary heal spot on each (the AI only locates them; the repair is the existing heal). Faces: YuNet (`models/yunet.onnx`, OpenCV Zoo, MIT). Blemishes: the local detection U-Net of ABPN (Lei et al., CVPR 2022; Alibaba DAMO ModelScope `cv_unet_skin_retouching`, Apache-2.0), exported to ONNX after https://github.com/aoguai/skin-retouching-onnxruntime with the weights stored as float16 (`models/blemish.onnx`, 36 MB). Both run in the browser; nothing is uploaded.
+
+## 匯入 Lightroom 預設集
+
+「⋯ → 匯入預設集（含 Lightroom）」可以一次選多個 `.xmp`、`.lrtemplate` 或帶有設定的 `.dng`，轉成「我的預設」。檔案只當文字讀取設定值，不會執行。滑桿依 PRESETS.md 的倍率換算，色調與顏色滑桿是疊加在照片原本的起點上。無法轉換：Adobe 色彩描述檔的色彩表（Look／LookTable／RGBTable）、絕對色溫、裁切、鏡頭描述檔、銳化與降噪、局部調整。
