@@ -3327,6 +3327,59 @@ $('#mReset').onclick = async () => {
   im.params = startingParams(im); im.presetId = null; refreshAll(); fitView(); commit();
   toast(im.look && camLookOn ? (im.lookSrc === 'camera' ? '已重設為相機寫入的設定' : '已重設為相機 JPEG 的色調') : '已重設這張照片', 5000, { action: { label: '復原', fn: undo } });
 };
+// ---------- 「看正片光源」: a light table (nothing to do with editing) ----------
+// One pure white rectangle, the rest of the screen black (a mini-LED or OLED panel then lights only that patch). Sizes are film
+// formats in mm: an iPad shows 132 CSS px per inch (264 ppi at 2x), other screens are assumed at the CSS 96 and can be corrected with
+// the scale slider. A web page cannot set the screen's brightness, so that stays with the user; the screen is kept awake while open.
+const LT_FORMATS = [['135', '135 單格', 36, 24], ['135s', '135 六格條', 228, 35], ['645', '120 6×4.5', 56, 41.5], ['66', '120 6×6', 56, 56], ['67', '120 6×7', 70, 56], ['69', '120 6×9', 84, 56], ['45', '4×5', 120, 96], ['full', '整個螢幕', 0, 0]];
+function openLightTable() {
+  if (document.getElementById('lightTable')) return;
+  const iPad = /iPad/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1), ppmm = (iPad ? 132 : 96) / 25.4;
+  let st = { f: '135', w: 36, h: 24, cx: 0.5, cy: 0.42, cal: 100, margin: 2 }; try { Object.assign(st, JSON.parse(localStorage.getItem('rawedit:lighttable') || '{}')); } catch { }
+  const save = () => { try { localStorage.setItem('rawedit:lighttable', JSON.stringify(st)); } catch { } };
+  const root = el('div', { id: 'lightTable' }), handle = el('div', { class: 'lthandle' }), size = el('div', { class: 'ltsize' }), box = el('div', { class: 'ltbox' }, size, handle), bar = el('div', { class: 'ltbar' });
+  const k = () => ppmm * st.cal / 100;
+  const layout = () => {
+    const W = root.clientWidth, H = root.clientHeight; let w, h;
+    if (st.f === 'full') { w = W; h = H; } else { w = Math.min(W, (st.w + 2 * st.margin) * k()); h = Math.min(H, (st.h + 2 * st.margin) * k()); }
+    const x = clamp(st.cx * W - w / 2, 0, W - w), y = clamp(st.cy * H - h / 2, 0, H - h);
+    Object.assign(box.style, { left: x + 'px', top: y + 'px', width: w + 'px', height: h + 'px' });
+    size.textContent = st.f === 'full' ? '' : `${+st.w.toFixed(1)} × ${+st.h.toFixed(1)} mm` + (st.margin ? `（外加 ${st.margin} mm 邊）` : '');
+    size.style.top = y < 30 ? 'calc(100% + 6px)' : '-26px';
+    [...seg.children].forEach(b => b.classList.toggle('on', b.dataset.f === st.f));
+  };
+  const seg = el('span', { style: 'display:contents' });
+  for (const [id, name, w, h] of LT_FORMATS) seg.append(el('button', { 'data-f': id, onclick: () => { st.f = id; if (w) { const tall = st.h > st.w; st.w = tall ? Math.min(w, h) : Math.max(w, h); st.h = tall ? Math.max(w, h) : Math.min(w, h); } save(); layout(); wake(); } }, name));
+  const cal = el('input', { type: 'range', min: '70', max: '140', step: '0.5', value: String(st.cal), 'aria-label': '尺寸校正', oninput: () => { st.cal = +cal.value; calV.textContent = st.cal + '%'; save(); layout(); wake(); } }), calV = el('span', {}, st.cal + '%');
+  let lock = null; const keepAwake = async () => { try { if (navigator.wakeLock && document.visibilityState === 'visible') lock = await navigator.wakeLock.request('screen'); } catch { } };
+  const onVis = () => { if (document.visibilityState === 'visible') keepAwake(); };
+  const close = () => { clearTimeout(timer); document.removeEventListener('visibilitychange', onVis); removeEventListener('resize', layout); try { lock && lock.release(); } catch { } if (document.fullscreenElement || document.webkitFullscreenElement) (document.exitFullscreen || document.webkitExitFullscreen).call(document); root.remove(); };
+  const full = () => { const on = document.fullscreenElement || document.webkitFullscreenElement; try { if (on) (document.exitFullscreen || document.webkitExitFullscreen).call(document); else (root.requestFullscreen || root.webkitRequestFullscreen).call(root); } catch { } wake(); };
+  bar.append(seg, el('button', { onclick: () => { [st.w, st.h] = [st.h, st.w]; save(); layout(); wake(); } }, '轉向'),
+    el('button', { onclick: () => { st.margin = st.margin ? 0 : 2; save(); layout(); wake(); } }, '邊距 0／2 mm'), el('span', {}, '尺寸校正'), cal, calV,
+    el('button', { onclick: full }, '全螢幕'), el('button', { onclick: close }, '關閉'),
+    el('div', { class: 'ltnote' }, '把螢幕亮度調到最大，並關掉「原彩顯示」和「夜覽」，光才是最亮、最白的。拖曳白色區塊移動，拖右下角圓點改大小。幾秒後這排按鈕會自動隱藏，點一下黑色的地方再叫出來。' + (iPad ? '' : '這台裝置的實際尺寸可能不準，放一張底片比對後用「尺寸校正」調整。')));
+  let timer = 0; const wake = () => { root.classList.remove('clean'); clearTimeout(timer); timer = setTimeout(() => root.classList.add('clean'), 5000); };
+  let drag = null;
+  root.addEventListener('pointerdown', e => {
+    if (bar.contains(e.target)) { wake(); return; }
+    const clean = root.classList.contains('clean'); wake(); if (clean || st.f === 'full') return; // the first touch only brings the controls back
+    if (e.target === handle) drag = { t: 'size', x: e.clientX, y: e.clientY, w: st.w, h: st.h, cx: st.cx, cy: st.cy };
+    else if (box.contains(e.target)) drag = { t: 'move', x: e.clientX, y: e.clientY, cx: st.cx, cy: st.cy };
+    if (drag) { root.setPointerCapture(e.pointerId); e.preventDefault(); }
+  });
+  root.addEventListener('pointermove', e => {
+    if (!drag) return; const W = root.clientWidth, H = root.clientHeight, dx = e.clientX - drag.x, dy = e.clientY - drag.y; wake();
+    if (drag.t === 'move') { st.cx = clamp(drag.cx + dx / W, 0, 1); st.cy = clamp(drag.cy + dy / H, 0, 1); }
+    else { st.f = 'free'; st.w = clamp(drag.w + dx / k(), 5, 400); st.h = clamp(drag.h + dy / k(), 5, 400); st.cx = drag.cx + (st.w - drag.w) * k() / 2 / W; st.cy = drag.cy + (st.h - drag.h) * k() / 2 / H; } // the top left corner stays put
+    layout();
+  });
+  const up = () => { if (drag) { const r = box.getBoundingClientRect(); st.cx = (r.left + r.width / 2) / root.clientWidth; st.cy = (r.top + r.height / 2) / root.clientHeight; drag = null; save(); } };
+  root.addEventListener('pointerup', up); root.addEventListener('pointercancel', up);
+  root.append(box, bar); document.body.append(root); addEventListener('resize', layout); document.addEventListener('visibilitychange', onVis);
+  layout(); wake(); keepAwake(); openLightTable.state = st;
+}
+$('#mLightTable').onclick = () => { $('#modalMenu').classList.remove('on'); openLightTable(); };
 $('#mExportPresets').onclick = () => download(new Blob([JSON.stringify({ app: 'RAW Editor', presets: userPresets }, null, 1)], { type: 'application/json' }), 'raw-editor-presets.json');
 // ---------- Lightroom presets (.xmp, .lrtemplate, or a .dng that carries the settings) as user presets ----------
 // The files are only read as text: the crs: settings of the XMP packet, or the fields of the .lrtemplate table (never run).
@@ -3510,7 +3563,7 @@ async function exportImage(im, o, prog) {
 }
 
 // ---------- boot ----------
-window.__dbg = { importPresetFiles, lrSettingsFromText, presetFromLightroom, userPresets, applyPreset, aiBlemish, findFaces, aiRetouch, aiLightBeam, styleToAll, refStyle, locateReference, referenceTarget, geoFromRef, curveFromPairs, cdfCurve, fitCamLUTCV, lutAt, matchStyle, styleStats, applyReference, refLuts, lutFor, saveRefLut, loadRefLut, migrateGlow, lookFromCameraSettings, lensfunFor, lensfunDB, alignJpeg, warpJpeg, fitCamLUT, cellRGB, fitCameraLook, lookStats, LOOK_KEYS, needsCamLook, clearCameraLook, hslBandW, startingParams, activeMask, smartAlpha, upgradeSubjectMask, AI, syncBrush, solveUpright, findVP, computeUpright, autoStraighten, detectSegments, uprightImage, levelAngle, horizonAngle, perspPx, mapPt, isoToCanvas, healUI, addSpotAt, detectDust, applySpotsToBuffer, refreshSpotSource, autoTone, profileParams, PROFILES, displayedColorAt, pickColorAt, curveLUTFor, calibMatrix, wbFromRGB, autoWB, histLabel, pasteSettings, COPY_GROUPS, FILM_LUTS: typeof FILM_LUTS !== "undefined" ? FILM_LUTS : null, decodeFilmLUT, loadFilmLUTs, images, state, clone, defaultsFor, applyPreset, CurveEditor, schedulePresetThumbs, get renderer() { return renderer; }, get cur() { return CUR(); }, selectTab, setParam, commit, geometry, requestRender, exportImage, applyPresetUI, PRESETS, selectImage, undo, redo, refreshAll, updateHistogram, curveEd, decodeFile, addMask, activeMask, selectMask, strokeStart, strokeMove, isoToCanvas, canvasToIso, maskDrag, BR, uniformsFromParams, buildLensTable, get view() { return view; } };
+window.__dbg = { openLightTable, importPresetFiles, lrSettingsFromText, presetFromLightroom, userPresets, applyPreset, aiBlemish, findFaces, aiRetouch, aiLightBeam, styleToAll, refStyle, locateReference, referenceTarget, geoFromRef, curveFromPairs, cdfCurve, fitCamLUTCV, lutAt, matchStyle, styleStats, applyReference, refLuts, lutFor, saveRefLut, loadRefLut, migrateGlow, lookFromCameraSettings, lensfunFor, lensfunDB, alignJpeg, warpJpeg, fitCamLUT, cellRGB, fitCameraLook, lookStats, LOOK_KEYS, needsCamLook, clearCameraLook, hslBandW, startingParams, activeMask, smartAlpha, upgradeSubjectMask, AI, syncBrush, solveUpright, findVP, computeUpright, autoStraighten, detectSegments, uprightImage, levelAngle, horizonAngle, perspPx, mapPt, isoToCanvas, healUI, addSpotAt, detectDust, applySpotsToBuffer, refreshSpotSource, autoTone, profileParams, PROFILES, displayedColorAt, pickColorAt, curveLUTFor, calibMatrix, wbFromRGB, autoWB, histLabel, pasteSettings, COPY_GROUPS, FILM_LUTS: typeof FILM_LUTS !== "undefined" ? FILM_LUTS : null, decodeFilmLUT, loadFilmLUTs, images, state, clone, defaultsFor, applyPreset, CurveEditor, schedulePresetThumbs, get renderer() { return renderer; }, get cur() { return CUR(); }, selectTab, setParam, commit, geometry, requestRender, exportImage, applyPresetUI, PRESETS, selectImage, undo, redo, refreshAll, updateHistogram, curveEd, decodeFile, addMask, activeMask, selectMask, strokeStart, strokeMove, isoToCanvas, canvasToIso, maskDrag, BR, uniformsFromParams, buildLensTable, get view() { return view; } };
 buildPanels(); initDesignUI(); fitCanvas();
 if (location.protocol.startsWith('http') && 'serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => { });
 (async () => {

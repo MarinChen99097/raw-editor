@@ -255,3 +255,16 @@ button:focus-visible, [role="slider"]:focus-visible, select:focus-visible, input
 
 ::-webkit-scrollbar { width: 8px; height: 8px; } ::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 4px; } ::-webkit-scrollbar-track { background: transparent; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* 「看正片光源」: the screen as a light table — one pure white patch, everything else black */
+#lightTable { position: fixed; inset: 0; z-index: 200; background: #000; touch-action: none; user-select: none; -webkit-user-select: none; overflow: hidden; }
+#lightTable .ltbox { position: absolute; background: #fff; cursor: move; }
+#lightTable .lthandle { position: absolute; right: -22px; bottom: -22px; width: 44px; height: 44px; border-radius: 50%; border: 2px solid #777; background: #222; cursor: nwse-resize; }
+#lightTable .ltsize { position: absolute; left: 0; top: -26px; font: 500 12px/20px var(--font-sans); color: #999; white-space: nowrap; }
+#lightTable .ltbar { position: absolute; left: 0; right: 0; bottom: 0; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); background: #111; color: #aaa; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font: 400 12px/16px var(--font-sans); }
+#lightTable .ltbar button { min-height: 36px; padding: 0 10px; background: #1c1c1c; border: 1px solid #333; color: #bbb; font-weight: 400; }
+#lightTable .ltbar button.on { border-color: #888; color: #eee; }
+#lightTable .ltbar .ltnote { flex: 1 1 100%; color: #777; }
+#lightTable .ltbar input[type=range] { width: 120px; }
+#lightTable.clean .ltbar, #lightTable.clean .lthandle, #lightTable.clean .ltsize { display: none; }
+#lightTable.clean .ltbox { cursor: default; }
