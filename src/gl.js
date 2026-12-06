@@ -94,6 +94,7 @@ class Renderer {
     this.tmpFB = gl.createFramebuffer();
     this.seed = Math.random() * 100;
   }
+  get lost() { return this.gl.isContextLost(); }
   _sh(type, src) {
     const gl = this.gl; const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('Shader: ' + gl.getShaderInfoLog(s));

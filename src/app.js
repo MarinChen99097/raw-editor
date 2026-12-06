@@ -58,6 +58,7 @@ async function decodeFile(file, opts, onProgress) {
 function friendlyError(e) {
   const m = (e && e.message) || String(e);
   if (m.includes('JXL_DNG')) return '這張 ProRAW 用 JPEG-XL 壓縮，瀏覽器版 LibRaw 解不開。請到 iPhone「設定 > 相機 > 格式 > ProRAW 格式」改選「JPEG」後再拍。';
+  if (/FBO\w* incomplete|GL_LOST/.test(m)) return '繪圖記憶體被系統回收或不足，請重新整理頁面再開一次（可先關掉其他分頁或 App）。';
   if (/Unsupported file format|not RAW file/i.test(m)) return '不是支援的 RAW 或圖片格式（' + m + '）';
   return m;
 }
@@ -73,6 +74,32 @@ const IMG_DEFAULTS = Object.assign(clone(DEFAULTS), { sharpen: 0, nrColor: 0 });
 const defaultsFor = imOrFile => { const f = imOrFile && (imOrFile.file || imOrFile); return f && f._isImage ? IMG_DEFAULTS : DEFAULTS; };
 let renderer; try { renderer = new Renderer($('#view')); } catch (e) { $('#drop').innerHTML = '<h1>無法啟動</h1><p>' + e.message + '</p>'; throw e; }
 const curveEd = new CurveEditor(document.createElement('canvas'), () => { onCurveChange(); });
+// The browser can take the WebGL context away (iOS does under memory pressure, or while the page waits behind the file picker);
+// every GPU object dies with it. preventDefault asks for it back; then the renderer is rebuilt and the current photo re-uploaded.
+let glLost = false, glWaiters = [], glLostT = 0;
+const glDown = () => glLost || renderer.lost;
+function glReady(ms = 10000) { // -> Promise<boolean>: the context is usable (waits for a pending restore)
+  if (!glDown()) return Promise.resolve(true);
+  return new Promise(res => { const w = ok => { clearTimeout(t); glWaiters = glWaiters.filter(x => x !== w); res(ok); }; const t = setTimeout(() => w(false), ms); glWaiters.push(w); });
+}
+$('#view').addEventListener('webglcontextlost', e => {
+  e.preventDefault(); glLost = true; console.warn('WebGL context lost');
+  clearTimeout(glLostT); glLostT = setTimeout(() => { if (glLost && !document.hidden) toast('繪圖資源被系統回收，尚未恢復。請重新整理頁面。', 8000); }, 10000);
+});
+$('#view').addEventListener('webglcontextrestored', () => {
+  clearTimeout(glLostT);
+  try { renderer = new Renderer($('#view')); } catch (e) { console.error(e); toast('繪圖資源無法恢復，請重新整理頁面。', 8000); return; }
+  glLost = false; console.warn('WebGL context restored');
+  BR.imId = null; // brush masks are uploaded again on the next render
+  if (filmLUTState) { filmLUTState = null; loadFilmLUTs(); }
+  const loading = glWaiters.length > 0; glWaiters.slice().forEach(w => w(true));
+  const im = CUR(), pd = state.previewData; if (loading || !im) return; // a photo that is being opened uploads itself
+  if (!pd || pd.imId !== im.id || !im.fullW) { selectImage(cur); return; }
+  try {
+    renderer.setSource(pd.data, pd.w, pd.h, pd.scale, im.fullW, im.fullH); refreshSpotSource(im, true);
+    renderer.setCamLUT(activeLut(im), CAM_LUT_N); renderer.setCurveLUT(curveLUTFor(im.params)); requestRender(false);
+  } catch (e) { console.error(e); selectImage(cur); }
+});
 const CUR = () => images[cur];
 const imgKey = f => f.name + '|' + f.size + '|' + f.lastModified;
 const userPresets = JSON.parse(localStorage.getItem('rawedit:presets') || '[]');
@@ -2865,10 +2892,10 @@ function fitCanvas() {
 }
 let renderReq = null, fullTimer = null, histTimer = null;
 function requestRender(interactive) {
-  const im = CUR(); if (!im || !renderer.src) return;
+  const im = CUR(); if (!im || !renderer.src || glDown()) return;
   if (renderReq) cancelAnimationFrame(renderReq);
   renderReq = requestAnimationFrame(() => {
-    renderReq = null;
+    renderReq = null; if (glDown() || !renderer.src) return;
     const G = currentGeometry();
     // never render the preview above the decoded source resolution (half-size decode -> half the pixels)
     const qFull = previewQ(); const big = G.outW * G.outH * qFull * qFull > 2.5e6;
@@ -2877,7 +2904,7 @@ function requestRender(interactive) {
     renderer.renderResult(uniformsFromParams(im.params, im), G, q);
     draw();
     clearTimeout(fullTimer);
-    if (q < qFull) fullTimer = setTimeout(() => { if (CUR() !== im) return; syncBrush(im); renderer.renderResult(uniformsFromParams(im.params, im), currentGeometry(), previewQ()); draw(); }, 220);
+    if (q < qFull) fullTimer = setTimeout(() => { if (CUR() !== im || glDown() || !renderer.src) return; syncBrush(im); renderer.renderResult(uniformsFromParams(im.params, im), currentGeometry(), previewQ()); draw(); }, 220);
     clearTimeout(histTimer); histTimer = setTimeout(updateHistogram, interactive ? 160 : 0);
   });
 }
@@ -2894,7 +2921,7 @@ function viewMatrix() {
 function fitView() { state.zoom = 1; state.panX = 0; state.panY = 0; updateZoomLabel(); }
 function updateZoomLabel() { const im = CUR(); if (!im) { $('#zoomlbl').textContent = ''; return; } const G = currentGeometry(); const fit = Math.min(view.width / G.outW, view.height / G.outH); const pct = fit * state.zoom * 100 / (Math.min(devicePixelRatio || 1, 2)); $('#zoomlbl').textContent = (state.zoom === 1 ? '符合視窗 · ' : '') + Math.round(pct) + '%'; }
 function draw() {
-  if (!renderer.result) return;
+  if (!renderer.result || glDown()) return;
   renderer.draw(viewMatrix(), state.compare, state.split);
   drawOverlay();
 }
@@ -3266,7 +3293,14 @@ async function selectImage(i) {
     im.previewW = r.width; im.previewH = r.height; im.previewScale = sc; im.fullW = r.width * sc; im.fullH = r.height * sc;
     if (im.meta && im.meta.width) { const mw = (im.meta.flip & 4) ? im.meta.height : im.meta.width, mh = (im.meta.flip & 4) ? im.meta.width : im.meta.height; if (Math.abs(mw - im.fullW) <= 2 && Math.abs(mh - im.fullH) <= 2) { im.fullW = mw; im.fullH = mh; } }
     state.previewData = { data: r.data, w: r.width, h: r.height, scale: sc, imId: im.id };
-    renderer.setSource(r.data, r.width, r.height, sc, im.fullW, im.fullH);
+    // the context may have been lost while the file picker or the decode held the page up: wait for it, and retry once if the upload hits the loss
+    if (!(await glReady())) throw new Error('GL_LOST'); if (seq !== loadSeq) return;
+    try { renderer.setSource(r.data, r.width, r.height, sc, im.fullW, im.fullH); }
+    catch (e) {
+      await new Promise(res => setTimeout(res, 150)); if (!glDown()) throw e;
+      if (!(await glReady())) throw new Error('GL_LOST'); if (seq !== loadSeq) return;
+      renderer.setSource(r.data, r.width, r.height, sc, im.fullW, im.fullH);
+    }
     healUI.sig = null; healUI.sel = -1; refreshSpotSource(im, true);
     if (r.thumbURL && !im.thumbUrl) { im.thumbUrl = r.thumbURL; updateFilmstrip(); }
     if (r.thumb && !im.thumbBlobUrl) { im.thumbBlobUrl = URL.createObjectURL(new Blob([r.thumb], { type: 'image/jpeg' })); im.thumbUrl = im.thumbBlobUrl; updateFilmstrip(); }
