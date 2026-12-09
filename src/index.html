@@ -80,6 +80,10 @@
     <button id="mLoadJson">載入設定檔</button>
     <button id="mReset" class="danger">重設此照片</button>
   </div>
+  <div class="hdr"><span>備份</span></div>
+  <div class="hint" id="backupInfo"></div>
+  <div class="toolbar"><button id="mBackup" title="所有照片的調整、快照、我的預設集和偏好設定，存成一個檔案（手機會跳出分享選單，選「儲存到檔案」）">備份全部</button><button id="mRestore" title="選一個「備份全部」產生的檔案">從備份還原</button><button id="mOpenDir" style="display:none" title="開啟一個資料夾裡的照片；每張的調整會自動存成照片旁的同名 .json">開啟資料夾（自動存設定檔）</button></div>
+  <div class="hint" id="mOpenDirHint" style="display:none">用「開啟資料夾」開的照片，調整會自動寫成照片旁的同名 .json，換裝置時跟著照片走。</div>
   <div class="hdr"><span>預設集檔案</span></div>
   <div class="toolbar"><button id="mExportPresets">匯出我的預設集</button><button id="mImportPresets" title="可以一次選多個檔：本程式匯出的 .json，或 Lightroom 的 .xmp、.lrtemplate、帶有設定的 .dng">匯入預設集（含 Lightroom）</button></div>
   <div class="hdr"><span>工具</span></div>

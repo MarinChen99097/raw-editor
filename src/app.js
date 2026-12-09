@@ -102,6 +102,35 @@ $('#view').addEventListener('webglcontextrestored', () => {
 });
 const CUR = () => images[cur];
 const imgKey = f => f.name + '|' + f.size + '|' + f.lastModified;
+// ---------- storage ----------
+// What belongs to a photo (edits, snapshots, fitted looks, reference LUTs) lives in IndexedDB: localStorage holds about 5 MB and
+// one AI mask is tens of KB. Reads stay synchronous through a copy in memory, filled once at start; small preferences stay in
+// localStorage. Without IndexedDB (some private modes) everything falls back to localStorage as before.
+const KV_BIG = /^rawedit:(edit|snap|look|clook3|reflut):/;
+const KV = {
+  m: new Map(), db: null, warned: false,
+  async init() {
+    try {
+      this.db = await new Promise((res, rej) => { const r = indexedDB.open('rawedit', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); r.onblocked = () => rej(new Error('blocked')); });
+      await new Promise((res, rej) => { const tx = this.db.transaction('kv'), c = tx.objectStore('kv').openCursor(); c.onsuccess = () => { const cur = c.result; if (cur) { this.m.set(cur.key, cur.value); cur.continue(); } }; tx.oncomplete = res; tx.onerror = tx.onabort = () => rej(tx.error); });
+    } catch (e) { console.warn('IndexedDB unavailable, keeping edits in localStorage', e); this.db = null; }
+    try { // what earlier versions kept in localStorage moves over once (kept there until the write has succeeded)
+      const ks = []; for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (KV_BIG.test(k)) ks.push(k); }
+      if (!this.db) for (const k of ks) this.m.set(k, localStorage.getItem(k));
+      else if (ks.length) {
+        await new Promise((res, rej) => { const tx = this.db.transaction('kv', 'readwrite'), st = tx.objectStore('kv'); for (const k of ks) if (!this.m.has(k)) { const v = localStorage.getItem(k); this.m.set(k, v); st.put(v, k); } tx.oncomplete = res; tx.onerror = tx.onabort = () => rej(tx.error); });
+        for (const k of ks) localStorage.removeItem(k);
+      }
+    } catch (e) { console.warn('storage migration', e); }
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { }); } catch { } // ask the browser not to evict it
+  },
+  get(k) { return this.m.has(k) ? this.m.get(k) : null; },
+  set(k, v) { this.m.set(k, v); if (!this.db) { localStorage.setItem(k, v); return; } this.tx(st => st.put(v, k)); }, // localStorage throws when full, as before
+  del(k) { this.m.delete(k); if (!this.db) { localStorage.removeItem(k); return; } this.tx(st => st.delete(k)); },
+  tx(fn) { try { const tx = this.db.transaction('kv', 'readwrite'); fn(tx.objectStore('kv')); tx.onerror = tx.onabort = () => this.fail(tx.error); } catch (e) { this.fail(e); } },
+  fail(e) { console.error('storage', e); if (this.warned) return; this.warned = true; toast('瀏覽器的儲存空間不足或無法寫入，這次的調整沒有存起來。請到「更多 → 備份全部」存成檔案。', 9000, { kind: 'err' }); },
+};
+await KV.init();
 const userPresets = JSON.parse(localStorage.getItem('rawedit:presets') || '[]');
 try { state.hq = localStorage.getItem('rawedit:hq') === '1'; state.hist = localStorage.getItem('rawedit:hist') !== '0'; { const sc = localStorage.getItem('rawedit:scope'); state.scope = sc === null ? state.hist : sc !== '0'; } } catch { }
 
@@ -394,7 +423,7 @@ const CLOOK = 'rawedit:clook3:'; // bump when the conversion or the fit changes:
 function noteCameraSettings(im, cs) {
   if (!cs || !cs.crd) return; im.camSettings = cs;
   if (im.lookSrc === 'camera') return;
-  let st = null; try { st = JSON.parse(localStorage.getItem(CLOOK + im.key) || 'null'); localStorage.removeItem('rawedit:look:' + im.key); } catch { }
+  let st = null; try { st = JSON.parse(KV.get(CLOOK + im.key) || 'null'); KV.del('rawedit:look:' + im.key); } catch { }
   im.look = st || lookFromCameraSettings(cs); im.lookFitted = !!st; im.lookSrc = 'camera'; im.camLut = null;
 }
 // the base match: the camera settings stay as they are; exposure, white balance and corner brightness are matched to the
@@ -403,7 +432,7 @@ async function fitCameraSettingsLook(im, src, isStale = () => false) {
   if (!im.thumbBlobUrl) return null;
   const v = await fitCameraLook(im, src, isStale, { cameraLook: lookFromCameraSettings(im.camSettings) });
   if (!v) return null;
-  im.look = v; im.lookFitted = true; im.lookInfo = fitCameraLook.last; try { localStorage.setItem(CLOOK + im.key, JSON.stringify(v)); } catch { }
+  im.look = v; im.lookFitted = true; im.lookInfo = fitCameraLook.last; try { KV.set(CLOOK + im.key, JSON.stringify(v)); } catch { }
   return v;
 }
 const LOOK_GW = 40; // colour grid columns (rows follow the aspect ratio)
@@ -769,8 +798,8 @@ async function fitCameraLook(im, src, isStale = () => false, opts = {}) {
   }
 }
 const takeLut = (im, v) => { if (v && v._lut) im.camLut = v._lut; return v; };
-function saveLook(im) { try { localStorage.setItem('rawedit:look:' + im.key, JSON.stringify(im.look)); } catch { } }
-function loadLook(key) { try { const s = localStorage.getItem('rawedit:look:' + key); return s ? JSON.parse(s) : null; } catch { return null; } }
+function saveLook(im) { try { KV.set('rawedit:look:' + im.key, JSON.stringify(im.look)); } catch { } }
+function loadLook(key) { try { const s = KV.get('rawedit:look:' + key); return s ? JSON.parse(s) : null; } catch { return null; } }
 // the photo's starting point: defaults plus the fitted camera look. Every 「重設」 (photo, section) returns here, like
 // Lightroom's reset to the import defaults; double-tapping a single slider still sets that slider to 0.
 function startingParams(im) { const p = clone(defaultsFor(im)); if (im.look && camLookOn) mergeLook(p, im.look); return p; }
@@ -823,18 +852,18 @@ async function saveRefLut(id, L, cap = REF_CAP) { // cap: the largest offset sto
   let s = '';
   try { const z = new Uint8Array(await new Response(new Blob([q]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer()); for (let i = 0; i < z.length; i += 0x8000) s += String.fromCharCode(...z.subarray(i, i + 0x8000)); s = (cap === REF_CAP ? '' : cap + '|') + btoa(s); }
   catch (e) { console.warn('reference LUT not stored', e); return false; }
-  let ids = []; try { ids = JSON.parse(localStorage.getItem(REF_LUT + 'ids') || '[]'); } catch { }
+  let ids = []; try { ids = JSON.parse(KV.get(REF_LUT + 'ids') || '[]'); } catch { }
   ids = ids.filter(x => x !== id); ids.push(id);
   for (;;) {
-    while (ids.length > REF_KEEP) localStorage.removeItem(REF_LUT + ids.shift());
-    try { localStorage.setItem(REF_LUT + id, s); localStorage.setItem(REF_LUT + 'ids', JSON.stringify(ids)); return true; }
-    catch (e) { if (ids.length <= 1) break; localStorage.removeItem(REF_LUT + ids.shift()); } // full: drop the oldest and try again
+    while (ids.length > REF_KEEP) KV.del(REF_LUT + ids.shift());
+    try { KV.set(REF_LUT + id, s); KV.set(REF_LUT + 'ids', JSON.stringify(ids)); return true; }
+    catch (e) { if (ids.length <= 1) break; KV.del(REF_LUT + ids.shift()); } // full: drop the oldest and try again
   }
   toast('瀏覽器的儲存空間不足：重新整理後，這張照片的 AI／參考照片顏色要重新套用一次', 5000); return false;
 }
 async function loadRefLut(id) {
   try {
-    let s = localStorage.getItem(REF_LUT + id); if (!s) return null;
+    let s = KV.get(REF_LUT + id); if (!s) return null;
     let cap = REF_CAP; { const i = s.indexOf('|'); if (i > 0) { cap = parseFloat(s.slice(0, i)) || REF_CAP; s = s.slice(i + 1); } }
     const q = new Int8Array(await new Response(new Blob([Uint8Array.from(atob(s), c => c.charCodeAt(0))]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
     const N = CAM_LUT_N, L = new Float32Array(q.length); if (q.length !== N * N * N * 3) return null;
@@ -1743,8 +1772,8 @@ function histLabel(a, b) {
   return ch.map(k => { const n = PARAM_NAMES[k] || k, v = b[k]; return typeof v === 'number' ? `${n} ${k === 'exposure' ? fmt.ev(v) : fmt.int(v)}` : n; }).join('、');
 }
 const snapKey = im => 'rawedit:snap:' + im.key;
-function loadSnaps(im) { if (!im.snaps) { try { im.snaps = JSON.parse(localStorage.getItem(snapKey(im)) || '[]'); } catch { im.snaps = []; } } return im.snaps; }
-function saveSnaps(im) { try { localStorage.setItem(snapKey(im), JSON.stringify(im.snaps || [])); } catch { toast('儲存空間不足，快照沒有存起來'); } }
+function loadSnaps(im) { if (!im.snaps) { try { im.snaps = JSON.parse(KV.get(snapKey(im)) || '[]'); } catch { im.snaps = []; } } return im.snaps; }
+function saveSnaps(im) { try { KV.set(snapKey(im), JSON.stringify(im.snaps || [])); } catch { toast('儲存空間不足，快照沒有存起來'); } }
 function addSnapshot() {
   const im = CUR(); if (!im) return; const list = loadSnaps(im);
   const name = prompt('快照名稱：', '快照 ' + (list.length + 1)); if (!name) return;
@@ -3027,8 +3056,25 @@ function stripAmount(p) { const c = clone(p); delete c._presetAmount; return c; 
 function undo() { const im = CUR(); if (!im || im.hi <= 0) return; im.hi--; im.params = JSON.parse(im.hist[im.hi]); im.presetId = null; refreshAll(); updateUndoButtons(); saveEdits(im); }
 function redo() { const im = CUR(); if (!im || im.hi >= im.hist.length - 1) return; im.hi++; im.params = JSON.parse(im.hist[im.hi]); im.presetId = null; refreshAll(); updateUndoButtons(); saveEdits(im); }
 function updateUndoButtons() { const im = CUR(); $('#btnUndo').disabled = !im || im.hi <= 0; $('#btnRedo').disabled = !im || im.hi >= im.hist.length - 1; }
-let saveT; function saveEdits(im) { clearTimeout(saveT); saveT = setTimeout(() => { try { localStorage.setItem('rawedit:edit:' + im.key, JSON.stringify(stripAmount(im.params))); } catch { } }, 300); }
-function loadEdits(key) { try { const s = localStorage.getItem('rawedit:edit:' + key); return s ? mergeParams(JSON.parse(s)) : null; } catch { return null; } }
+// Every change is saved by itself: in the browser's storage, and for a photo opened through 「開啟資料夾」 also as the same-name
+// .json beside it (written a little later, so a slider drag is one write).
+function saveEdits(im) {
+  clearTimeout(im._saveT); im._saveT = setTimeout(() => { try { KV.set('rawedit:edit:' + im.key, JSON.stringify(stripAmount(im.params))); } catch (e) { KV.fail(e); } }, 300);
+  if (im.file && im.file._dir) { clearTimeout(im._sideT); im._sideT = setTimeout(() => writeSidecar(im), 1500); }
+}
+const sidecarName = im => im.name.replace(/\.[^.]+$/, '') + '.json';
+async function writeSidecar(im) {
+  try { const fh = await im.file._dir.getFileHandle(sidecarName(im), { create: true }), w = await fh.createWritable(); await w.write(settingsJSON(im)); await w.close(); }
+  catch (e) { console.error('sidecar', e); if (!writeSidecar.warned) { writeSidecar.warned = true; toast('無法把設定檔寫到資料夾（' + (e.message || e) + '）。調整仍存在瀏覽器裡。', 7000, { kind: 'err' }); } }
+}
+// the edits stored for a file; when the modification time differs (a copy made on another device) the same name and size will do
+function loadEdits(key) {
+  try {
+    let s = KV.get('rawedit:edit:' + key);
+    if (!s) { const pre = 'rawedit:edit:' + key.slice(0, key.lastIndexOf('|') + 1), hits = []; for (const k of KV.m.keys()) if (k.startsWith(pre)) hits.push(k); if (hits.length === 1) s = KV.get(hits[0]); }
+    return s ? mergeParams(JSON.parse(s)) : null;
+  } catch { return null; }
+}
 function mergeParams(p) { if (p && p.glow) p = Object.assign({}, p, { glow: migrateGlow(p.glow) }); const d = defaultParams(); const deep = (a, b) => { for (const k of Object.keys(b)) { if (b[k] && typeof b[k] === 'object' && !Array.isArray(b[k]) && a[k] && typeof a[k] === 'object') deep(a[k], b[k]); else a[k] = b[k]; } }; deep(d, p || {}); return d; }
 
 // ---------- rendering ----------
@@ -3539,7 +3585,7 @@ function applyLoadedSettings(j) { const im = CUR(); if (!im) return; im.params =
 $('#btnMenu').onclick = () => { $('#modalMenu').classList.add('on'); };
 $('#menuClose').onclick = () => $('#modalMenu').classList.remove('on');
 for (const m of document.querySelectorAll('.modal')) m.addEventListener('click', e => { if (e.target === m) m.classList.remove('on'); });
-$('#mSaveJson').onclick = () => { const im = CUR(); if (!im) return; download(new Blob([settingsJSON(im)], { type: 'application/json' }), im.name.replace(/\.[^.]+$/, '') + '.json'); };
+$('#mSaveJson').onclick = () => { const im = CUR(); if (!im) return; saveFileOut(new Blob([settingsJSON(im)], { type: 'application/json' }), im.name.replace(/\.[^.]+$/, '') + '.json'); };
 $('#mLoadJson').onclick = () => { const inp = el('input', { type: 'file', accept: '.json' }); inp.onchange = async () => { try { applyLoadedSettings(JSON.parse(await inp.files[0].text())); } catch (e) { toast('讀取失敗：' + e.message); } }; inp.click(); };
 $('#mCopy').onclick = () => { const im = CUR(); if (!im) return; state.clipboard = stripAmount(im.params); toast('已複製設定'); };
 $('#mPaste').onclick = () => openPasteDialog(false);
@@ -3623,6 +3669,61 @@ function openLightTable() {
   layout(); wake(); keepAwake(); hdr(); openLightTable.state = st;
 }
 $('#mLightTable').onclick = () => { $('#modalMenu').classList.remove('on'); openLightTable(); };
+// ---------- backup: everything this browser holds, as one file ----------
+const BACKUP_AT = 'rawedit:backupAt';
+function backupInfo() {
+  let n = 0; for (const k of KV.m.keys()) if (k.startsWith('rawedit:edit:')) n++;
+  let at = 0; try { at = +localStorage.getItem(BACKUP_AT) || 0; } catch { }
+  const b = $('#backupInfo'); if (b) b.textContent = `瀏覽器裡存有 ${n} 張照片的調整，每次修改都會自動儲存。` + (at ? `上次備份：${new Date(at).toLocaleDateString()}。` : n ? '還沒有備份過。' : '');
+  return { n, at };
+}
+// a file to keep: on a phone the share sheet (「儲存到檔案」, iCloud Drive, AirDrop), elsewhere a download. -> false when the user cancelled
+async function saveFileOut(blob, name) {
+  const f = new File([blob], name, { type: blob.type });
+  if (IS_TOUCH && navigator.canShare && navigator.canShare({ files: [f] })) {
+    try { await navigator.share({ files: [f] }); return true; }
+    catch (e) { if (e && e.name === 'AbortError') return false; console.warn('share', e); } // any other failure: fall through to a download
+  }
+  download(blob, name); return true;
+}
+async function backupAll() {
+  const kv = {}, prefs = {}; for (const [k, v] of KV.m) kv[k] = v;
+  try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith('rawedit:') && !KV_BIG.test(k)) prefs[k] = localStorage.getItem(k); } } catch { }
+  const d = new Date(), name = `raw-editor-backup-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}.json`;
+  if (!await saveFileOut(new Blob([JSON.stringify({ app: 'RAW Editor', backup: 1, date: d.toISOString(), kv, prefs })], { type: 'application/json' }), name)) return;
+  try { localStorage.setItem(BACKUP_AT, String(Date.now())); } catch { } backupInfo();
+  toast(`已備份 ${Object.keys(kv).filter(k => k.startsWith('rawedit:edit:')).length} 張照片的調整和預設集` + (IS_TOUCH ? '' : '；請把檔案放到雲端或另一顆硬碟'), 5000, { kind: 'ok' });
+}
+async function restoreBackup(file) {
+  let j; try { j = JSON.parse(await file.text()); } catch { toast('讀取失敗：不是備份檔'); return; }
+  if (!j || !j.backup || !j.kv) { toast('讀取失敗：這不是「備份全部」產生的檔案'); return; }
+  const ks = Object.keys(j.kv).filter(k => KV_BIG.test(k)), n = ks.filter(k => k.startsWith('rawedit:edit:')).length;
+  if (!confirm(`還原 ${n} 張照片的調整` + (j.prefs && j.prefs['rawedit:presets'] ? '、我的預設集' : '') + '和偏好設定？\n同一張照片在這台裝置上的調整會被備份裡的取代，其他照片不受影響。完成後會重新載入頁面。')) return;
+  for (const k of ks) KV.set(k, j.kv[k]);
+  try { for (const [k, v] of Object.entries(j.prefs || {})) if (k.startsWith('rawedit:') && k !== BACKUP_AT) localStorage.setItem(k, v); } catch { }
+  if (KV.db) await new Promise(res => { const tx = KV.db.transaction('kv', 'readwrite'); tx.objectStore('kv').get('x'); tx.oncomplete = tx.onerror = tx.onabort = res; }); // the writes above are done when a later transaction is
+  location.reload();
+}
+$('#mBackup').onclick = backupAll;
+$('#mRestore').onclick = () => { const inp = el('input', { type: 'file', accept: '.json,application/json' }); inp.onchange = () => inp.files[0] && restoreBackup(inp.files[0]); inp.click(); };
+// 「開啟資料夾」 (browsers with the File System Access API: desktop Chrome and Edge): the photos of a folder, each with its
+// same-name .json applied, and every later change written back to that .json by itself
+if (window.showDirectoryPicker) {
+  $('#mOpenDir').style.display = ''; $('#mOpenDirHint').style.display = '';
+  $('#mOpenDir').onclick = async () => {
+    let dir; try { dir = await showDirectoryPicker({ mode: 'readwrite' }); } catch { return; }
+    $('#modalMenu').classList.remove('on'); status('讀取資料夾…'); const files = [];
+    try { for await (const h of dir.values()) { if (h.kind !== 'file' || h.name.startsWith('.')) continue; const f = await h.getFile(); f._dir = dir; files.push(f); } } catch (e) { status(''); toast('無法讀取資料夾：' + (e.message || e)); return; }
+    status(''); files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    if (!files.length) { toast('這個資料夾裡沒有檔案'); return; }
+    await addFiles(files); toast('之後的調整會自動存成照片旁的同名 .json', 4000, { kind: 'ok' });
+  };
+}
+backupInfo();
+{ // a reminder, at most once a fortnight, when there are edits that no backup holds
+  const { n, at } = backupInfo(); let asked = 0; try { asked = +localStorage.getItem('rawedit:backupAsk') || 0; } catch { }
+  if (n >= 5 && Date.now() - Math.max(at, asked) > 14 * 864e5) setTimeout(() => { try { localStorage.setItem('rawedit:backupAsk', String(Date.now())); } catch { } toast(`有 ${n} 張照片的調整只存在這個瀏覽器裡`, 8000, { action: { label: '備份', fn: backupAll } }); }, 4000);
+}
 $('#mExportPresets').onclick = () => download(new Blob([JSON.stringify({ app: 'RAW Editor', presets: userPresets }, null, 1)], { type: 'application/json' }), 'raw-editor-presets.json');
 // ---------- Lightroom presets (.xmp, .lrtemplate, or a .dng that carries the settings) as user presets ----------
 // The files are only read as text: the crs: settings of the XMP packet, or the fields of the .lrtemplate table (never run).
