@@ -173,16 +173,18 @@ button:focus-visible, [role="slider"]:focus-visible, select:focus-visible, input
 #view, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 #overlay { pointer-events: none; }
 #thumbimg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: none; }
-.glass, #histo, #zoomlbl, #status { background: var(--glass); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); border: 1px solid var(--line); color: var(--ink); }
+.glass, #histo, #scope, #zoomlbl, #status { background: var(--glass); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); border: 1px solid var(--line); color: var(--ink); }
 #histo { position: absolute; right: var(--space-8); top: var(--space-8); width: 160px; height: 70px; border-radius: var(--radius-sm); cursor: pointer; }
 #histo.clip { border-color: var(--clip-high); }
+#scope { position: absolute; right: var(--space-8); top: calc(var(--space-8) + 78px); width: 160px; height: 160px; border-radius: var(--radius-sm); pointer-events: none; }
+#scope.top { top: var(--space-8); }
 #zoomlbl { position: absolute; left: var(--space-8); top: var(--space-8); padding: 2px var(--space-6); border-radius: var(--radius-xs); font: 500 11px/16px var(--font-sans); font-variant-numeric: tabular-nums; }
 #zoomlbl:empty { display: none; }
 #status { position: absolute; left: 50%; bottom: var(--space-12); transform: translateX(-50%); display: none; align-items: center; gap: var(--space-8); padding: 6px var(--space-12); border-radius: var(--radius-pill); font: 400 12px/16px var(--font-sans); white-space: nowrap; max-width: calc(100% - 24px); overflow: hidden; text-overflow: ellipsis; }
 #status.on { display: inline-flex; }
 #status::before { content: ""; width: 12px; height: 12px; flex: none; border-radius: 50%; border: 2px solid var(--track); border-top-color: var(--accent); animation: re-spin 0.8s linear infinite; }
 @keyframes re-spin { to { transform: rotate(360deg); } }
-@media (max-width: 600px) { #histo { width: 112px; height: 50px; } }
+@media (max-width: 600px) { #histo { width: 112px; height: 50px; } #scope { width: 112px; height: 112px; top: calc(var(--space-8) + 56px); } }
 
 /* empty screen */
 #drop { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-12); text-align: center; color: var(--ink-muted); padding: var(--space-24); background: var(--canvas); }
@@ -415,6 +417,7 @@ button:focus-visible, [role="slider"]:focus-visible, select:focus-visible, input
     <img id="thumbimg" alt="">
     <canvas id="overlay"></canvas>
     <canvas id="histo" width="320" height="140" aria-label="直方圖，點一下切換剪裁警告"></canvas>
+    <canvas id="scope" width="320" height="320" style="display:none" aria-label="向量示波器：顏色的色相與濃度分布，斜線是膚色線"></canvas>
     <div id="zoomlbl"></div>
     <div id="status" role="status"></div>
     <div id="drop">
@@ -474,6 +477,7 @@ button:focus-visible, [role="slider"]:focus-visible, select:focus-visible, input
   <div class="field"><span>RAW 從相機 JPEG 的色調開始</span><input id="optCamLook" type="checkbox" checked></div>
   <div class="field"><span>拖曳時也用高品質預覽（較慢）</span><input id="optHQ" type="checkbox"></div>
   <div class="field"><span>顯示直方圖</span><input id="optHist" type="checkbox" checked></div>
+  <div class="field"><span>顯示向量示波器（含膚色線）</span><input id="optScope" type="checkbox" checked></div>
   <div id="menuInfo"></div>
   <div class="hdr"><span>關於</span></div>
   <div class="info" id="about"></div>
@@ -1287,6 +1291,7 @@ uniform vec4  u_pcA[4];         // point colour: picked oklab L, a, b and radius
 uniform vec4  u_pcB[4];         // point colour: hue shift, saturation, luminance (-1..1)
 uniform int   u_nPC;
 uniform int   u_showMask;       // index of mask to tint red, -1 = none
+uniform int   u_maskA;          // index of the mask whose weight is written to alpha (vectorscope), -1 = none
 uniform int   u_maskDetail;     // 1 if any mask changes sharpening/texture (needs the mask before the detail pass)
 uniform int   u_outMode;        // 0 = 8-bit (dithered), 1 = high byte of 16-bit, 2 = low byte of 16-bit
 in vec2 v_uv; out vec4 o;
@@ -1429,7 +1434,7 @@ void main(){
     if(i >= u_nMasks) break;
     float w = maskPos(i, fullPx)*rangeW(i, Y0);
     if(u_mE[i].w > 0.0){ vec3 dd = lab0 - vec3(u_mE[i].z, u_mE[i].x, u_mE[i].y); float dist = length(vec3(dd.x*0.55, dd.y, dd.z)); w *= 1.0 - smoothstep(u_mE[i].w*0.55, u_mE[i].w, dist); }
-    if(i == u_showMask) wShow = w;
+    if(i == u_showMask || i == u_maskA) wShow = w;
     lExp += w*u_mA[i].x; lCon += w*u_mA[i].y; lHi += w*u_mA[i].z; lSh += w*u_mA[i].w;
     lWh += w*u_mB[i].x; lBl += w*u_mB[i].y; lTemp += w*u_mB[i].z; lTint += w*u_mB[i].w;
     lSat += w*u_mC[i].x; lCla += w*u_mC[i].y; lDeh += w*u_mC[i].z; lHue += w*u_mF[i].x; lColA += w*u_mF[i].z; lColB += w*u_mF[i].w; lGlow += w*u_mGlow[i];
@@ -1641,7 +1646,7 @@ void main(){
   if(u_showMask >= 0) e = mix(e, vec3(1.0, 0.15, 0.25), wShow*0.6);
   if(u_outMode == 0){
     e += (hash12(outPx + u_seed*7.0) - 0.5)/255.0;
-    o = vec4(clamp(e,0.0,1.0), 1.0);
+    o = vec4(clamp(e,0.0,1.0), u_maskA >= 0 ? wShow : 1.0);
   } else {
     vec3 v = floor(clamp(e,0.0,1.0)*65535.0 + 0.5);
     vec3 hi = floor(v/256.0);
@@ -2574,7 +2579,7 @@ class Renderer {
     const n = U.nMasks || 0; gl.uniform1i(u.u_nMasks, n);
     gl.uniform1i(u.u_anyCR, U.anyCR ? 1 : 0); if (n) { gl.uniform4fv(u.u_mE, U.mE); gl.uniform4fv(u.u_mF, U.mF); }
     if (n) { gl.uniform4fv(u.u_mG1, U.mG1); gl.uniform4fv(u.u_mG2, U.mG2); gl.uniform4fv(u.u_mA, U.mA); gl.uniform4fv(u.u_mB, U.mB); gl.uniform4fv(u.u_mC, U.mC); gl.uniform4fv(u.u_mD, U.mD); }
-    gl.uniform1i(u.u_showMask, U.showMask ?? -1); gl.uniform1i(u.u_maskDetail, U.maskDetail ? 1 : 0); gl.uniform1i(u.u_outMode, 0);
+    gl.uniform1i(u.u_showMask, U.showMask ?? -1); gl.uniform1i(u.u_maskA, U.maskA ?? -1); gl.uniform1i(u.u_maskDetail, U.maskDetail ? 1 : 0); gl.uniform1i(u.u_outMode, 0);
     gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, (U.useBrush && this.brush) ? this.brush.tex : this.emptyBrush); gl.uniform1i(u.u_brush, 3);
     { const L = U.lutId ? this.luts.get(U.lutId) : null; gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_3D, L ? L.tex : this.emptyLut); gl.uniform1i(u.u_lut, 4);
       gl.uniform1f(u.u_lutAmt, L ? Math.max(0, Math.min(1, U.lutAmt)) : 0); gl.uniform1f(u.u_lutN, L ? L.size : 2); }
@@ -2903,7 +2908,7 @@ function friendlyError(e) {
 
 // ---------- state ----------
 const images = []; let cur = -1;
-const state = { zoom: 1, panX: 0, panY: 0, compare: 0, split: 0.5, cropMode: false, tab: 'light', hq: false, hist: true, clipboard: null, previewData: null, busy: false,
+const state = { zoom: 1, panX: 0, panY: 0, compare: 0, split: 0.5, cropMode: false, tab: 'light', hq: false, hist: true, scope: true, clipboard: null, previewData: null, busy: false,
   maskSel: -1, showMask: false, tool: { size: 20, feather: 60, flow: 100, erase: false, spotSize: 25, spotFeather: 50, dustSens: 30, blemSens: 50, healMode: 'heal' }, cursor: null };
 const TOOL_DEFAULTS = { size: 20, feather: 60, flow: 100, spotSize: 25, spotFeather: 50, dustSens: 30, blemSens: 50 };
 const SPOT_DEFAULTS = { size: 25, feather: 50, opacity: 100, pupil: 50, darken: 50 };
@@ -2941,7 +2946,7 @@ $('#view').addEventListener('webglcontextrestored', () => {
 const CUR = () => images[cur];
 const imgKey = f => f.name + '|' + f.size + '|' + f.lastModified;
 const userPresets = JSON.parse(localStorage.getItem('rawedit:presets') || '[]');
-try { state.hq = localStorage.getItem('rawedit:hq') === '1'; state.hist = localStorage.getItem('rawedit:hist') !== '0'; } catch { }
+try { state.hq = localStorage.getItem('rawedit:hq') === '1'; state.hist = localStorage.getItem('rawedit:hist') !== '0'; { const sc = localStorage.getItem('rawedit:scope'); state.scope = sc === null ? state.hist : sc !== '0'; } } catch { }
 
 // ---------- geometry ----------
 const M = (a, b, c, d, e, f) => [a, b, 0, c, d, 0, e, f, 1];
@@ -3097,7 +3102,7 @@ async function lensfunFor(meta) {
   return { type: 'lensfun', name: l[1][0], dist: lerpRows(l[5], f, 3), tca: lerpRows(l[6], f, 6), vig,
     uD: l[3] / crop * Math.hypot(l[4], 1), uV: l[3] / crop };
 }
-const MASK_TYPES = { linear: 0, radial: 1, brush: 2, sky: 2, subject: 2, background: 2 }; // 2 = raster (brush texture channel)
+const MASK_TYPES = { linear: 0, radial: 1, brush: 2, sky: 2, subject: 2, background: 2, skin: 2 }; // 2 = raster (brush texture channel)
 function packMasks(U, masks) {
   const n = Math.min(8, masks.length); U.nMasks = n; if (!n) return;
   const A = () => new Float32Array(32); U.mG1 = A(); U.mG2 = A(); U.mA = A(); U.mB = A(); U.mC = A(); U.mD = A(); U.mE = A(); U.mF = A();
@@ -4293,21 +4298,22 @@ function selectTab(id) {
   else if (CUR() && wasLocal !== (id === 'local') && state.showMask && state.maskSel >= 0) requestRender(false); // red mask overlay on/off
   else drawOverlay(); // handles / crop frame only
   fitCanvas();
+  if (CUR() && wasLocal !== (id === 'local') && state.scope) updateHistogram(); // the scope follows the selected mask only in the local tab
 }
 function resetGroup(keys) { const im = CUR(); if (!im) return; const st = startingParams(im); for (const k of keys) setPath(im.params, k, clone(getPath(st, k))); refreshAll(); commit(); }
 function refreshBW() { const im = CUR(); const on = im && im.params.bw; const b = $('#bwToggle'); if (b) { b.classList.toggle('on', !!on); b.textContent = on ? '黑白：開（點擊關閉）' : '轉為黑白'; } $('#bwmix').style.display = on ? '' : 'none'; }
 function refreshAll() { refreshNavDots(); refreshHealUI(); if (CUR()) refreshSpotSource(CUR()); refreshProfileUI(); refreshGlowUI(); refreshPointColorUI(); if (CUR()) syncLut(CUR()); refreshLocalUI(); refreshLensUI(); for (const s of sliders.values()) s.update(); refreshBW(); if (CUR()) { curveEd.setCurves(CUR().params.curves); renderer.setCurveLUT(curveLUTFor(CUR().params)); } renderHistoryUI(); refreshCropUI(); refreshPresetUI(); requestRender(false); }
 
 // ---------- local adjustments panel ----------
-const MASK_NAMES = { linear: '線性漸層', radial: '放射狀', brush: '筆刷', sky: '天空', subject: '主體', background: '背景' };
-const MASK_ICON = { linear: '▤', radial: '◎', brush: '✎', sky: '☁', subject: '◉', background: '▢' };
+const MASK_NAMES = { linear: '線性漸層', radial: '放射狀', brush: '筆刷', sky: '天空', subject: '主體', background: '背景', skin: '膚色' };
+const MASK_ICON = { linear: '▤', radial: '◎', brush: '✎', sky: '☁', subject: '◉', background: '▢', skin: '☺' };
 let localUI = {};
 const activeMask = () => { const im = CUR(); return im && state.maskSel >= 0 ? im.params.masks[state.maskSel] || null : null; };
 function buildLocalPanel(sec) {
   sec.append(hdr('局部調整', el('button', { onclick: () => { const im = CUR(); if (!im || !im.params.masks.length) return; if (!confirm('刪除這張照片的全部遮罩？')) return; im.params.masks = []; state.maskSel = -1; refreshAll(); commit(); } }, '全部刪除')));
   sec.append(el('div', { class: 'toolbar addmask' },
     el('button', { onclick: () => addMask('linear') }, '＋ ▤ 線性漸層'), el('button', { onclick: () => addMask('radial') }, '＋ ◎ 放射狀'), el('button', { onclick: () => addMask('brush') }, '＋ ✎ 筆刷'),
-    el('button', { onclick: () => addMask('sky') }, '＋ ☁ 天空'), el('button', { onclick: () => addMask('subject') }, '＋ ◉ 主體（AI）'), el('button', { onclick: () => addMask('background') }, '＋ ▢ 背景（AI）'), el('button', { title: 'AI 找出畫面的視覺重點（人、物、建築都可以）和最亮的光源方向，放一道光束', onclick: () => aiLightBeam() }, '＋ ☀ 光束（AI）')));
+    el('button', { onclick: () => addMask('sky') }, '＋ ☁ 天空'), el('button', { onclick: () => addMask('subject') }, '＋ ◉ 主體（AI）'), el('button', { onclick: () => addMask('background') }, '＋ ▢ 背景（AI）'), el('button', { title: 'AI 找出人臉，依每張臉的膚色選取臉、脖子、手等皮膚；再用色溫、色調、色相把示波器上的膚色對到膚色線', onclick: () => addMask('skin') }, '＋ ☺ 膚色（AI）'), el('button', { title: 'AI 找出畫面的視覺重點（人、物、建築都可以）和最亮的光源方向，放一道光束', onclick: () => aiLightBeam() }, '＋ ☀ 光束（AI）')));
   localUI.chips = el('div', { class: 'chips maskchips' }); sec.append(localUI.chips);
   localUI.empty = el('div', { class: 'hint' }, '新增遮罩後，只有遮罩範圍內會套用下方的調整。線性漸層適合天空，放射狀適合主體或暗角，筆刷可以自由塗抹。');
   sec.append(localUI.empty);
@@ -4349,6 +4355,7 @@ function updateMaskChips() {
   ms.forEach((m, i) => box.append(el('button', { class: (i === state.maskSel ? 'on' : '') + (m.hidden ? ' off' : ''), onclick: () => selectMask(i) }, `${MASK_ICON[m.type]} ${i + 1} ${MASK_NAMES[m.type]}${m.invert ? '（反轉）' : ''}`)));
 }
 function refreshLocalUI() {
+  ensureSkinMasks(CUR());
   if (localUI.crRow) { const m = activeMask(); const on = !!(m && m.colorRange && m.colorRange.on); localUI.crRow.querySelector('.sl').style.display = on ? '' : 'none'; const sw = $('#crSwatch'); if (sw) { sw.style.display = on ? '' : 'none'; if (on) sw.style.background = m.colorRange.css || '#888'; } }
   if (!localUI.ed) return; const im = CUR();
   if (im && state.maskSel >= im.params.masks.length) state.maskSel = im.params.masks.length - 1;
@@ -4361,7 +4368,7 @@ function refreshLocalUI() {
   [...localUI.brushSeg.children].forEach(b => b.classList.toggle('on', (b.dataset.e === '1') === !!state.tool.erase));
   for (const [k, s] of sliders) if (k.startsWith('M.')) s.update();
 }
-function selectMask(i) { state.maskSel = i; state.cursor = null; refreshLocalUI(); requestRender(false); }
+function selectMask(i) { const sm = CUR() && CUR().params.masks[i]; if (sm && sm.type === 'skin' && AI.skinFail) AI.skinFail.delete(skinKey(CUR(), sm)); state.maskSel = i; state.cursor = null; refreshLocalUI(); requestRender(false); }
 function newId() { return Math.random().toString(36).slice(2, 9); }
 function addMask(type) {
   const im = CUR(); if (!im || !im.fullW) return; const ms = im.params.masks;
@@ -4371,10 +4378,11 @@ function addMask(type) {
   const m = Object.assign(clone(MASK_DEFAULTS), { id: newId(), type });
   if (type === 'linear') { const a = iso(0.5, 0.15), b = iso(0.5, 0.55); Object.assign(m, { x0: a[0], y0: a[1], x1: b[0], y1: b[1] }); }
   else if (type === 'radial') { const c = iso(0.5, 0.5), e = iso(0.5 + 0.22 * Math.min(G.outW, G.outH) / G.outW, 0.5); const r = Math.hypot(e[0] - c[0], e[1] - c[1]); Object.assign(m, { cx: c[0], cy: c[1], rx: r * 1.25, ry: r, angle: 0 }); }
-  else { const used = new Set(ms.filter(x => isRaster(x.type)).map(x => x.ch)); const ch = [0, 1, 2, 3].find(c => !used.has(c)); if (ch === undefined) { toast('筆刷／天空／主體／背景遮罩合計最多 4 個'); return; } Object.assign(m, { ch, strokes: [] }, type === 'brush' ? {} : { base: { kind: type, ev: im.params.exposure || 0 } }); }
+  else { const used = new Set(ms.filter(x => isRaster(x.type)).map(x => x.ch)); const ch = [0, 1, 2, 3].find(c => !used.has(c)); if (ch === undefined) { toast('筆刷／天空／主體／背景／膚色遮罩合計最多 4 個'); return; } Object.assign(m, { ch, strokes: [] }, type === 'brush' ? {} : { base: { kind: type, ev: im.params.exposure || 0 } }); }
   ms.push(m); state.maskSel = ms.length - 1; state.showMask = true;
   refreshAll(); commit();
   if (type === 'subject' || type === 'background') upgradeSubjectMask(m);
+  if (type === 'skin') return; // refreshAll -> ensureSkinMasks has started the AI
   toast(type === 'brush' ? '在照片上塗抹要調整的區域' : type === 'sky' ? '已選取天空。可以用畫筆加入、橡皮擦減去範圍' : type === 'subject' || type === 'background' ? '先用一般演算法選取，AI 正在分析…' : '拖曳圓點調整範圍，再調整下方滑桿');
 }
 function dupMask() {
@@ -5092,7 +5100,7 @@ function autoStraighten() {
 // Raster masks like the brush (one channel of the brush texture each), refined with the same brush/eraser. Sky and the
 // fallback subject are LightCraft's heuristics (MIT); "subject" uses the U^2-Net-P model (Apache-2.0 weights, rembg ONNX export
 // MIT) through onnxruntime-web (MIT) when it can be downloaded, running entirely on this device.
-const isRaster = t => t === 'brush' || t === 'sky' || t === 'subject' || t === 'background';
+const isRaster = t => t === 'brush' || t === 'sky' || t === 'subject' || t === 'background' || t === 'skin';
 const smoothJ = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const AI = { ort: null, sess: null, loading: null, cache: new Map() };
 // oriented-frame coordinates (0..1, ignoring crop and straighten) for every texel of the W x H brush texture
@@ -5126,6 +5134,7 @@ function smartAlpha(im, m, W, H, src) {
   const b = m.base || { kind: m.type }, S = Math.max(W, H), kind = b.kind;
   const { logL, blue } = logLumGrid(pd, W, H, b.ev);
   let a;
+  if (kind === 'skin' && !b.ai) return new Float32Array(W * H); // nothing until the faces have been looked at
   if (kind === 'sky') {
     const { ny } = orientedGrid(im, W, H); a = new Float32Array(W * H);
     for (let i = 0; i < W * H; i++) { const top = 1 - smoothJ(0.25, 0.7, ny[i]); a[i] = top * smoothJ(-3.5, -1.0, logL[i]) * (0.4 + 0.6 * Math.max(smoothJ(0, 0.3, blue[i]), smoothJ(0, 1.5, logL[i]))); }
@@ -5376,6 +5385,149 @@ async function aiLightBeam() {
   im.params.masks.push(m); state.maskSel = im.params.masks.length - 1; state.showMask = false; refreshAll(); commit();
   aiLightBeam.last = { found, subject: [x0, y0, x1, y1].map(v => +v.toFixed(2)), light, angle: m.angle, exposure: m.adj.exposure };
   toast(found ? 'AI 已從畫面最亮的地方往視覺重點放了一道光束；可以拖曳移動、旋轉，或調下方滑桿' : '找不到明顯的視覺重點，光束先指向畫面中間；可以拖曳移動、旋轉', 6000, { kind: 'ok' });
+}
+// ---------- 「膚色」遮罩: the skin of the people in the picture ----------
+// Where skin is: MediaPipe Selfie Multiclass (Google, Apache-2.0; ONNX export by senty-au, models/selfie_multiclass.onnx, 16 MB),
+// whose classes include face skin and body skin, so a skin-coloured bag or wall beside the person is not skin. It sees 256 x 256 px,
+// so it is run on a square around each face found by YuNet (the whole picture when there is none or there are many). Each face also
+// gives its own skin colour (median chromaticity of the cheeks and nose), which only trims what the network marked: straps,
+// jewellery, strands of hair. Without the network (offline, first use): that colour near each face, inside the U^2-Net subject.
+function loadFaceModel() { // one load, shared by callers that ask while it is still running
+  if (AI.blem) return Promise.resolve(AI.blem.face);
+  return AI.faceP || (AI.faceP = loadFaceModel0().catch(e => { AI.faceP = null; throw e; }));
+}
+async function loadFaceModel0() {
+  const BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/';
+  const ort = AI.ort || (AI.ort = await import(BASE + 'esm/ort.wasm-core.min.js'));
+  ort.env.wasm.wasmPaths = BASE; ort.env.wasm.numThreads = 1; ort.env.wasm.proxy = false;
+  return AI.face = await ort.InferenceSession.create(await aiModelFile('yunet.onnx'), { executionProviders: ['wasm'] });
+}
+function loadSkinSeg() { return AI.segP || (AI.segP = loadSkinSeg0().catch(e => { AI.segP = null; throw e; })); }
+async function loadSkinSeg0() {
+  const BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/';
+  const ort = AI.ort || (AI.ort = await import(BASE + 'esm/ort.wasm-core.min.js'));
+  ort.env.wasm.wasmPaths = BASE; ort.env.wasm.numThreads = 1; ort.env.wasm.proxy = false;
+  const buf = await aiModelFile('selfie_multiclass.onnx', '下載人像分割模型（只需一次）…');
+  status('準備人像分割模型…'); await new Promise(r => setTimeout(r, 30));
+  return AI.seg = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'] });
+}
+// probability of skin (face skin + body skin) for the rectangle (sx, sy, sw, sh) of canvas cv, as 256 x 256 floats
+const SEG_S = 256;
+async function segSkin(sess, cv, sx, sy, sw, sh) {
+  const S = SEG_S, c = document.createElement('canvas'); c.width = c.height = S; const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(cv, sx, sy, sw, sh, 0, 0, S, S);
+  const d = g.getImageData(0, 0, S, S).data, x = new Float32Array(S * S * 3); for (let i = 0; i < S * S; i++) for (let k = 0; k < 3; k++) x[i * 3 + k] = d[i * 4 + k] / 127.5 - 1; // NHWC, -1..1 as Google's metadata says (the export's card says 0..1; tried both on a portrait: both select the skin, this one with less haze on things beside the person)
+  const o = (await sess.run({ [sess.inputNames[0]]: new AI.ort.Tensor('float32', x, [1, S, S, 3]) }))[sess.outputNames[0]].data, out = new Float32Array(S * S);
+  for (let i = 0; i < S * S; i++) { // softmax over background, hair, body skin, face skin, clothes, others
+    let mx = -Infinity; for (let k = 0; k < 6; k++) mx = Math.max(mx, o[i * 6 + k]); let sum = 0; for (let k = 0; k < 6; k++) sum += Math.exp(o[i * 6 + k] - mx);
+    out[i] = (Math.exp(o[i * 6 + 2] - mx) + Math.exp(o[i * 6 + 3] - mx)) / sum;
+  }
+  return out;
+}
+// the network's skin probability over the whole w x h picture (canvas cv): the largest of the passes that cover a pixel
+async function skinPrior(sess, cv, faces) {
+  const w = cv.width, h = cv.height, P = new Float32Array(w * h), rects = [];
+  for (const f of faces.slice(0, 4)) { // a square of 9 face heights, the face in its upper middle; kept inside the picture
+    const fh = f.h * h, side = Math.min(w, h, Math.max(64, Math.round(9 * fh))), x = Math.round(Math.min(w - side, Math.max(0, (f.x + f.w / 2) * w - side / 2))), y = Math.round(Math.min(h - side, Math.max(0, f.y * h - 1.5 * fh)));
+    if (!rects.some(r => Math.abs(r[0] - x) < side * 0.15 && Math.abs(r[1] - y) < side * 0.15 && Math.abs(r[2] - side) < side * 0.2)) rects.push([x, y, side, side]);
+  }
+  if (!faces.length || faces.length > 4) rects.push([0, 0, w, h]);
+  for (let k = 0; k < rects.length; k++) {
+    const [rx, ry, rw, rh] = rects[k]; status(`AI 分析皮膚… ${k + 1} / ${rects.length}`); await new Promise(r => setTimeout(r, 30));
+    const m = await segSkin(sess, cv, rx, ry, rw, rh), S = SEG_S;
+    for (let y = ry; y < ry + rh; y++) for (let x = rx; x < rx + rw; x++) {
+      const fx = Math.min(S - 1.001, Math.max(0, (x + 0.5 - rx) / rw * S - 0.5)), fy = Math.min(S - 1.001, Math.max(0, (y + 0.5 - ry) / rh * S - 0.5)), x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0, o = y0 * S + x0;
+      const v = (m[o] * (1 - tx) + m[o + 1] * tx) * (1 - ty) + (m[o + S] * (1 - tx) + m[o + S + 1] * tx) * ty, i = y * w + x; if (v > P[i]) P[i] = v;
+    }
+  }
+  return P;
+}
+const median = a => { const s = Float32Array.from(a).sort(); return s.length ? s[s.length >> 1] : 0; };
+function skinMap(px, w, h, faces, subj, prior) { // -> Uint8Array w*h; prior: the network's skin probability, or null
+  const n = w * h, cb = new Float32Array(n), cr = new Float32Array(n), Y = new Float32Array(n), p = new Float32Array(n);
+  for (let i = 0; i < n; i++) { // chromaticity: Cb, Cr over luma, so skin in shade and in light fall together
+    const r = px[i * 4] / 255, g = px[i * 4 + 1] / 255, b = px[i * 4 + 2] / 255, y = 0.2126 * r + 0.7152 * g + 0.0722 * b, k = 1 / (y + 0.1);
+    Y[i] = y; cb[i] = (-0.1146 * r - 0.3854 * g + 0.5 * b) * k; cr[i] = (0.5 * r - 0.4542 * g - 0.0458 * b) * k;
+  }
+  const models = [];
+  for (const f of faces) {
+    const x0 = Math.max(0, Math.floor((f.x + 0.25 * f.w) * w)), x1 = Math.min(w, Math.ceil((f.x + 0.75 * f.w) * w)), y0 = Math.max(0, Math.floor((f.y + 0.4 * f.h) * h)), y1 = Math.min(h, Math.ceil((f.y + 0.8 * f.h) * h));
+    const a = [], c = [], l = []; for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const i = y * w + x; a.push(cb[i]); c.push(cr[i]); l.push(Y[i]); }
+    if (a.length < 4) continue;
+    const mb = median(a), mr = median(c), mY = median(l), sg = Math.min(0.08, Math.max(0.03, 2.5 * median(a.map((v, i) => Math.hypot(v - mb, c[i] - mr)))));
+    models.push({ mb, mr, mY, sg, cx: (f.x + f.w / 2) * w, cy: (f.y + f.h / 2) * h, fw: f.w * w, fh: f.h * h, f });
+  }
+  // the subject mask is used only when it covers the faces (a saliency model can pick something else)
+  const sAt = (x, y) => subj.map[Math.min(subj.h - 1, Math.floor(y / h * subj.h)) * subj.w + Math.min(subj.w - 1, Math.floor(x / w * subj.w))] / 255;
+  if (subj && models.length) { let s = 0; for (const m of models) s += sAt(m.cx, m.cy); if (s / models.length < 0.4) subj = null; }
+  if (!models.length) { subj = null; models.push({ mb: -0.11, mr: 0.14, mY: 0.6, sg: 0.07, any: true }); }
+  if (prior) { // the network says where; the faces' colour only trims it (things that are far from every face's skin colour)
+    const ms = models.filter(m => !m.any);
+    for (let i = 0; i < n; i++) {
+      if (prior[i] < 0.02) continue; let c = ms.length ? 0 : 1;
+      for (const m of ms) c = Math.max(c, (1 - smoothJ(m.sg * 1.6, m.sg * 3.5, Math.hypot(cb[i] - m.mb, cr[i] - m.mr))) * smoothJ(0.15, 0.35, Y[i] / Math.max(m.mY, 1e-3)));
+      p[i] = prior[i] * (0.55 + 0.45 * c);
+    }
+  } else for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x; let best = 0;
+    for (const m of models) {
+      let v = (1 - smoothJ(m.sg, m.sg * 2.2, Math.hypot(cb[i] - m.mb, cr[i] - m.mr))) * smoothJ(0.3, 0.5, Y[i] / Math.max(m.mY, 1e-3)); if (v <= best) continue; // darker than skin in shade: hair, brows
+      if (!m.any) { const dy = (y - m.cy) / m.fh; v *= (1 - smoothJ(3.5, 5, Math.abs(x - m.cx) / m.fw)) * smoothJ(-2.5, -1.5, dy) * (1 - smoothJ(7, 9, dy)); }
+      if (v > best) best = v;
+    }
+    p[i] = subj && best > 0 ? best * smoothJ(0.15, 0.5, sAt(x, y)) : best;
+  }
+  gauss3(p, w, h, 1.2);
+  const out = new Uint8Array(n); for (let i = 0; i < n; i++) out[i] = Math.round(smoothJ(0.3, 0.7, p[i]) * 255); return out;
+}
+async function runSkinAI(im) {
+  const t0 = performance.now();
+  const g0 = Object.assign({}, im.params.geo, { angle: 0, crop: { x: 0, y: 0, w: 1, h: 1 }, tr: null, upright: null }), G0 = geometry(g0, im.fullW, im.fullH, true);
+  const q = clone(im.params); q.masks = []; // the photo as developed, without the local adjustments (this mask's own included)
+  const U = uniformsFromParams(q, im, {}); U.showMask = -1; U.clipWarn = 0; const r = renderer.readSmall(U, G0, 512, 'ai'), cv = rgbaCanvas(r);
+  let faces = [], subj = null, prior = null;
+  try { status('AI 尋找人臉…'); const sess = await loadFaceModel(); await new Promise(res => setTimeout(res, 30)); faces = (await findFaces(sess, cv)).slice(0, 12); } catch (e) { console.warn('skin: faces', e); }
+  try { prior = await skinPrior(await loadSkinSeg(), cv, faces); } catch (e) { console.warn('skin: segmentation', e); }
+  if (!prior && faces.length && CUR() === im) try { const ai = await runSubjectAI(im); subj = { map: AI.cache.get(ai.z), w: ai.w, h: ai.h }; } catch (e) { console.warn('skin: subject', e); }
+  status('');
+  const map = skinMap(r.px, r.w, r.h, faces, subj, prior);
+  const z = new Uint8Array(await new Response(new Blob([map]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+  let s = ''; for (let i = 0; i < z.length; i += 32768) s += String.fromCharCode.apply(null, z.subarray(i, i + 32768));
+  const zz = btoa(s); AI.cache.set(zz, map);
+  return { z: zz, w: r.w, h: r.h, faces: faces.length, seg: !!prior, ms: Math.round(performance.now() - t0), geo: { rot: im.params.geo.rot, flipH: im.params.geo.flipH, flipV: im.params.geo.flipV } };
+}
+// The result belongs to a photo and a mask id, not to a mask object: undo, redo and history replace the objects, and the user may
+// have moved to another photo by the time it arrives. AI.skin keeps it (key: photo id : mask id) so a mask that comes back
+// without one (redo, undo to the moment it was added) gets it again; ensureSkinMasks runs the AI for any that never got one.
+const skinKey = (im, m) => im.id + ':' + m.id;
+async function upgradeSkinMask(m, im = CUR()) {
+  if (!im) return; const key = skinKey(im, m), id = m.id; AI.skin = AI.skin || new Map(); AI.skinBusy = AI.skinBusy || new Set(); AI.skinFail = AI.skinFail || new Set();
+  if (AI.skinBusy.has(key)) return; AI.skinBusy.add(key);
+  try {
+    const ai = await runSkinAI(im), res = { z: ai.z, w: ai.w, h: ai.h, geo: ai.geo, im: im.id }; AI.skin.set(key, res);
+    const mm = im.params.masks.find(x => x.id === id && x.type === 'skin'); if (!mm) return; // deleted or undone: kept in AI.skin for a redo
+    mm.base = Object.assign({}, mm.base, { ai: res });
+    if (CUR() !== im) { // the user moved on: record it for that photo without touching the screen
+      const snap = JSON.stringify(im.params); if (im.hist[im.hi] !== snap) { im.hist = im.hist.slice(0, im.hi + 1); im.hist.push(snap); if (im.hist.length > 60) im.hist.shift(); im.hi = im.hist.length - 1; im.edited = true; saveEdits(im); }
+      return;
+    }
+    BR.sig = ['', '', '', '']; syncBrush(im); requestRender(false); commit();
+    toast(!ai.seg ? (ai.faces ? '人像分割模型無法載入，先依臉的膚色選取（旁邊顏色相近的東西可能被選到）。可以用橡皮擦修正。' : '人像分割模型無法載入，也找不到人臉；先選畫面中一般膚色範圍的顏色。')
+      : ai.faces ? `已選取皮膚（${ai.faces} 張臉；臉、脖子、手臂、手）。用畫筆／橡皮擦修邊，再調色溫、色調、色相，讓示波器上的膚色靠到膚色線。` : '找不到人臉，已選取整張照片裡 AI 認出的皮膚。可以用畫筆／橡皮擦修正。', 7000, { kind: 'ok' });
+  } catch (e) { console.error(e); status(''); AI.skinFail.add(key); if (CUR() === im) toast('膚色遮罩無法建立（' + (e.message || e) + '）。點一下這個遮罩可以再試一次。', 6000); }
+  finally { AI.skinBusy.delete(key); }
+}
+// skin masks of the photo on screen that have no result, or one made for another photo (pasted settings): give them theirs
+function ensureSkinMasks(im) {
+  const pd = state.previewData; if (!im || !im.fullW || !renderer.src || !pd || pd.imId !== im.id || glDown()) return;
+  let changed = false;
+  for (const m of im.params.masks || []) {
+    if (m.type !== 'skin') continue; const b = m.base || (m.base = { kind: 'skin' });
+    if (b.ai && b.ai.im && b.ai.im !== im.id) delete b.ai;
+    if (b.ai) continue; const key = skinKey(im, m), hit = AI.skin && AI.skin.get(key);
+    if (hit) { b.ai = hit; changed = true; } // not a new history step: the step that had it is still there
+    else if (!(AI.skinFail && AI.skinFail.has(key))) upgradeSkinMask(m, im);
+  }
+  if (changed) { BR.sig = ['', '', '', '']; requestRender(false); }
 }
 async function upgradeSubjectMask(m) {
   const im = CUR(); if (!im) return;
@@ -5788,10 +5940,15 @@ function drawOverlay() {
   for (const [ax, ay, bx, by] of [[(x0 + x1) / 2 - L / 2, y0, (x0 + x1) / 2 + L / 2, y0], [(x0 + x1) / 2 - L / 2, y1, (x0 + x1) / 2 + L / 2, y1], [x0, (y0 + y1) / 2 - L / 2, x0, (y0 + y1) / 2 + L / 2], [x1, (y0 + y1) / 2 - L / 2, x1, (y0 + y1) / 2 + L / 2]]) { ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke(); }
 }
 function updateHistogram() {
-  const im = CUR(); if (!im || !renderer.src || !state.hist) { $('#histo').style.display = 'none'; return; }
-  $('#histo').style.display = '';
+  const im = CUR(), on = im && renderer.src && !glDown();
+  $('#histo').style.display = on && state.hist ? '' : 'none'; $('#scope').style.display = on && state.scope ? '' : 'none'; $('#scope').classList.toggle('top', !state.hist);
+  if (!on || !(state.hist || state.scope)) return;
   const HU = uniformsFromParams(im.params, im); HU.showMask = -1; HU.clipWarn = 0;
+  // with a mask selected in the local tab the scope shows where that mask's pixels sit (its weight comes back in alpha)
+  HU.maskA = state.tab === 'local' && state.maskSel >= 0 && state.maskSel < HU.nMasks ? state.maskSel : -1;
   const { px, w, h } = renderer.readSmall(HU, currentGeometry(), 256);
+  if (state.scope) drawScope(px, w, h, HU.maskA >= 0);
+  if (!state.hist) return;
   const hr = new Uint32Array(256), hg = new Uint32Array(256), hb = new Uint32Array(256), hl = new Uint32Array(256);
   for (let i = 0; i < w * h * 4; i += 4) { hr[px[i]]++; hg[px[i + 1]]++; hb[px[i + 2]]++; hl[(px[i] * 54 + px[i + 1] * 183 + px[i + 2] * 19) >> 8]++; }
   const cv = $('#histo'), ctx = cv.getContext('2d'); ctx.clearRect(0, 0, cv.width, cv.height);
@@ -5805,6 +5962,48 @@ function updateHistogram() {
   ctx.globalCompositeOperation = 'source-over';
   curveEd.hist = Array.from(hl); if (state.tab === 'curve') curveEd.draw();
 }
+// Vectorscope: every pixel plotted by its chroma (Rec.709 Cb right, Cr up), so hue is the angle and saturation the distance from
+// the centre. Ring: chroma SCOPE_MAX (more saturated colours sit on it), dots: the six primaries, line: the skin tone line (123 deg),
+// where skin of any complexion falls when the white balance is right. masked: alpha of px = weight of the selected mask.
+const SCOPE_MAX = 0.28, SKIN_DEG = 123;
+const scopeRGB = (cb, cr, y) => [y + 1.5748 * cr, y - 0.1873 * cb - 0.4681 * cr, y + 1.8556 * cb].map(v => Math.round(255 * Math.min(1, Math.max(0, v))));
+function drawScope(px, w, h, masked) {
+  const cv = $('#scope'), ctx = cv.getContext('2d'), N = cv.width, c = N / 2, R = c - 14, k = R / SCOPE_MAX;
+  const all = new Float32Array(N * N), sel = masked ? new Float32Array(N * N) : null;
+  for (let i = 0; i < w * h * 4; i += 4) {
+    const r = px[i] / 255, g = px[i + 1] / 255, b = px[i + 2] / 255; let x = (-0.1146 * r - 0.3854 * g + 0.5 * b) * k, y = (0.5 * r - 0.4542 * g - 0.0458 * b) * k;
+    const d = Math.hypot(x, y); if (d > R) { x *= R / d; y *= R / d; }
+    const o = Math.round(c - y) * N + Math.round(c + x); all[o]++; if (sel) sel[o] += px[i + 3] / 255;
+  }
+  const dots = scopeBuf || (scopeBuf = document.createElement('canvas')); dots.width = dots.height = N;
+  const img = new ImageData(N, N), D = img.data, ref = Math.log1p(w * h / 400);
+  for (let o = 0; o < N * N; o++) {
+    if (!all[o]) continue; const x = (o % N - c) / k, y = (c - Math.floor(o / N)) / k;
+    const tA = Math.min(1, Math.log1p(all[o]) / ref), tS = sel ? Math.min(1, Math.log1p(sel[o] * 3) / ref) : 0, col = scopeRGB(x, y, 0.62), q = o * 4;
+    if (sel) { const g = 150; D[q] = col[0] * tS + g * (1 - tS); D[q + 1] = col[1] * tS + g * (1 - tS); D[q + 2] = col[2] * tS + g * (1 - tS); D[q + 3] = 255 * Math.max(tS, 0.22 * tA); }
+    else { D[q] = col[0]; D[q + 1] = col[1]; D[q + 2] = col[2]; D[q + 3] = 255 * (0.25 + 0.75 * tA); }
+  }
+  dots.getContext('2d').putImageData(img, 0, 0);
+  ctx.clearRect(0, 0, N, N); ctx.lineCap = 'round';
+  const pt = (deg, rr) => [c + Math.cos(deg * Math.PI / 180) * rr, c - Math.sin(deg * Math.PI / 180) * rr];
+  ctx.lineWidth = 3; // hue ring
+  for (let a = 0; a < 360; a += 5) { const col = scopeRGB(Math.cos(a * Math.PI / 180) * 0.2, Math.sin(a * Math.PI / 180) * 0.2, 0.6); ctx.strokeStyle = `rgb(${col})`; ctx.beginPath(); ctx.arc(c, c, R, -(a + 5.5) * Math.PI / 180, -a * Math.PI / 180); ctx.stroke(); }
+  ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(255,255,255,0.22)'; ctx.setLineDash([4, 5]);
+  for (const [r, g, b] of [[1, 0, 0], [1, 0, 1], [0, 0, 1], [0, 1, 1], [0, 1, 0], [1, 1, 0]]) { // primaries: spoke and dot
+    const deg = Math.atan2(0.5 * r - 0.4542 * g - 0.0458 * b, -0.1146 * r - 0.3854 * g + 0.5 * b) * 180 / Math.PI, p = pt(deg, R);
+    ctx.beginPath(); ctx.moveTo(c, c); ctx.lineTo(p[0], p[1]); ctx.stroke();
+    ctx.fillStyle = `rgb(${r * 255},${g * 255},${b * 255})`; ctx.beginPath(); ctx.arc(p[0], p[1], 6, 0, 7); ctx.fill();
+  }
+  ctx.setLineDash([]);
+  ctx.drawImage(dots, 0, 0);
+  const s = pt(SKIN_DEG, R - 4), t = pt(SKIN_DEG, R + 7); // skin tone line, drawn over the trace
+  ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 5; ctx.beginPath(); ctx.moveTo(c, c); ctx.lineTo(s[0], s[1]); ctx.stroke();
+  ctx.strokeStyle = '#ffd9b8'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(c, c); ctx.lineTo(s[0], s[1]); ctx.stroke();
+  ctx.fillStyle = '#ffd9b8'; ctx.beginPath(); ctx.arc(t[0], t[1], 5, 0, 7); ctx.fill(); // a small head-and-shoulders mark at its end
+  ctx.beginPath(); ctx.arc(t[0], t[1] + 12, 8, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.5)'; ctx.beginPath(); ctx.arc(c, c, 2, 0, 7); ctx.fill();
+}
+let scopeBuf = null;
 function onCurveChange() { const im = CUR(); if (!im) return; im.params.curves = clone(curveEd.curves); renderer.setCurveLUT(curveLUTFor(im.params)); requestRender(true); clearTimeout(onCurveChange.t); onCurveChange.t = setTimeout(commit, 400); }
 
 
@@ -6344,6 +6543,7 @@ async function importPresetFiles(files) {
 $('#mImportPresets').onclick = () => { const inp = el('input', { type: 'file', multiple: '' }); inp.onchange = () => { if (inp.files.length) importPresetFiles([...inp.files]); }; inp.click(); }; // .json (ours), .xmp, .lrtemplate, .dng
 $('#optCamLook').checked = camLookOn; $('#optCamLook').onchange = e => { camLookOn = e.target.checked; try { localStorage.setItem('rawedit:camlook', camLookOn ? '1' : '0'); } catch { } };
 $('#optHQ').checked = state.hq; $('#optHQ').onchange = e => { state.hq = e.target.checked; try { localStorage.setItem('rawedit:hq', state.hq ? '1' : '0'); } catch { } };
+$('#optScope').checked = state.scope; $('#optScope').onchange = e => { state.scope = e.target.checked; try { localStorage.setItem('rawedit:scope', state.scope ? '1' : '0'); } catch { } updateHistogram(); };
 $('#optHist').checked = state.hist; $('#optHist').onchange = e => { state.hist = e.target.checked; try { localStorage.setItem('rawedit:hist', state.hist ? '1' : '0'); } catch { } updateHistogram(); };
 $('#btnUndo').onclick = undo; $('#btnRedo').onclick = redo;
 addEventListener('keydown', e => {
@@ -6450,7 +6650,7 @@ async function exportImage(im, o, prog) {
 }
 
 // ---------- boot ----------
-window.__dbg = { openLightTable, importPresetFiles, lrSettingsFromText, presetFromLightroom, userPresets, applyPreset, aiBlemish, findFaces, aiRetouch, aiLightBeam, styleToAll, refStyle, locateReference, referenceTarget, geoFromRef, curveFromPairs, cdfCurve, fitCamLUTCV, lutAt, matchStyle, styleStats, applyReference, refLuts, lutFor, saveRefLut, loadRefLut, migrateGlow, lookFromCameraSettings, lensfunFor, lensfunDB, alignJpeg, warpJpeg, fitCamLUT, cellRGB, fitCameraLook, lookStats, LOOK_KEYS, needsCamLook, clearCameraLook, hslBandW, startingParams, activeMask, smartAlpha, upgradeSubjectMask, AI, syncBrush, solveUpright, findVP, computeUpright, autoStraighten, detectSegments, uprightImage, levelAngle, horizonAngle, perspPx, mapPt, isoToCanvas, healUI, addSpotAt, detectDust, applySpotsToBuffer, refreshSpotSource, autoTone, profileParams, PROFILES, displayedColorAt, pickColorAt, curveLUTFor, calibMatrix, wbFromRGB, autoWB, histLabel, pasteSettings, COPY_GROUPS, FILM_LUTS: typeof FILM_LUTS !== "undefined" ? FILM_LUTS : null, decodeFilmLUT, loadFilmLUTs, images, state, clone, defaultsFor, applyPreset, CurveEditor, schedulePresetThumbs, get renderer() { return renderer; }, get cur() { return CUR(); }, selectTab, setParam, commit, geometry, requestRender, exportImage, applyPresetUI, PRESETS, selectImage, undo, redo, refreshAll, updateHistogram, curveEd, decodeFile, addMask, activeMask, selectMask, strokeStart, strokeMove, isoToCanvas, canvasToIso, maskDrag, BR, uniformsFromParams, buildLensTable, get view() { return view; } };
+window.__dbg = { runSkinAI, openLightTable, importPresetFiles, lrSettingsFromText, presetFromLightroom, userPresets, applyPreset, aiBlemish, findFaces, aiRetouch, aiLightBeam, styleToAll, refStyle, locateReference, referenceTarget, geoFromRef, curveFromPairs, cdfCurve, fitCamLUTCV, lutAt, matchStyle, styleStats, applyReference, refLuts, lutFor, saveRefLut, loadRefLut, migrateGlow, lookFromCameraSettings, lensfunFor, lensfunDB, alignJpeg, warpJpeg, fitCamLUT, cellRGB, fitCameraLook, lookStats, LOOK_KEYS, needsCamLook, clearCameraLook, hslBandW, startingParams, activeMask, smartAlpha, upgradeSubjectMask, AI, syncBrush, solveUpright, findVP, computeUpright, autoStraighten, detectSegments, uprightImage, levelAngle, horizonAngle, perspPx, mapPt, isoToCanvas, healUI, addSpotAt, detectDust, applySpotsToBuffer, refreshSpotSource, autoTone, profileParams, PROFILES, displayedColorAt, pickColorAt, curveLUTFor, calibMatrix, wbFromRGB, autoWB, histLabel, pasteSettings, COPY_GROUPS, FILM_LUTS: typeof FILM_LUTS !== "undefined" ? FILM_LUTS : null, decodeFilmLUT, loadFilmLUTs, images, state, clone, defaultsFor, applyPreset, CurveEditor, schedulePresetThumbs, get renderer() { return renderer; }, get cur() { return CUR(); }, selectTab, setParam, commit, geometry, requestRender, exportImage, applyPresetUI, PRESETS, selectImage, undo, redo, refreshAll, updateHistogram, curveEd, decodeFile, addMask, activeMask, selectMask, strokeStart, strokeMove, isoToCanvas, canvasToIso, maskDrag, BR, uniformsFromParams, buildLensTable, get view() { return view; } };
 buildPanels(); initDesignUI(); fitCanvas();
 if (location.protocol.startsWith('http') && 'serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => { });
 (async () => {

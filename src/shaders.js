@@ -237,6 +237,7 @@ uniform vec4  u_pcA[4];         // point colour: picked oklab L, a, b and radius
 uniform vec4  u_pcB[4];         // point colour: hue shift, saturation, luminance (-1..1)
 uniform int   u_nPC;
 uniform int   u_showMask;       // index of mask to tint red, -1 = none
+uniform int   u_maskA;          // index of the mask whose weight is written to alpha (vectorscope), -1 = none
 uniform int   u_maskDetail;     // 1 if any mask changes sharpening/texture (needs the mask before the detail pass)
 uniform int   u_outMode;        // 0 = 8-bit (dithered), 1 = high byte of 16-bit, 2 = low byte of 16-bit
 in vec2 v_uv; out vec4 o;
@@ -379,7 +380,7 @@ void main(){
     if(i >= u_nMasks) break;
     float w = maskPos(i, fullPx)*rangeW(i, Y0);
     if(u_mE[i].w > 0.0){ vec3 dd = lab0 - vec3(u_mE[i].z, u_mE[i].x, u_mE[i].y); float dist = length(vec3(dd.x*0.55, dd.y, dd.z)); w *= 1.0 - smoothstep(u_mE[i].w*0.55, u_mE[i].w, dist); }
-    if(i == u_showMask) wShow = w;
+    if(i == u_showMask || i == u_maskA) wShow = w;
     lExp += w*u_mA[i].x; lCon += w*u_mA[i].y; lHi += w*u_mA[i].z; lSh += w*u_mA[i].w;
     lWh += w*u_mB[i].x; lBl += w*u_mB[i].y; lTemp += w*u_mB[i].z; lTint += w*u_mB[i].w;
     lSat += w*u_mC[i].x; lCla += w*u_mC[i].y; lDeh += w*u_mC[i].z; lHue += w*u_mF[i].x; lColA += w*u_mF[i].z; lColB += w*u_mF[i].w; lGlow += w*u_mGlow[i];
@@ -591,7 +592,7 @@ void main(){
   if(u_showMask >= 0) e = mix(e, vec3(1.0, 0.15, 0.25), wShow*0.6);
   if(u_outMode == 0){
     e += (hash12(outPx + u_seed*7.0) - 0.5)/255.0;
-    o = vec4(clamp(e,0.0,1.0), 1.0);
+    o = vec4(clamp(e,0.0,1.0), u_maskA >= 0 ? wShow : 1.0);
   } else {
     vec3 v = floor(clamp(e,0.0,1.0)*65535.0 + 0.5);
     vec3 hi = floor(v/256.0);

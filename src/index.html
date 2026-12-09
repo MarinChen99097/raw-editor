@@ -29,6 +29,7 @@
     <img id="thumbimg" alt="">
     <canvas id="overlay"></canvas>
     <canvas id="histo" width="320" height="140" aria-label="直方圖，點一下切換剪裁警告"></canvas>
+    <canvas id="scope" width="320" height="320" style="display:none" aria-label="向量示波器：顏色的色相與濃度分布，斜線是膚色線"></canvas>
     <div id="zoomlbl"></div>
     <div id="status" role="status"></div>
     <div id="drop">
@@ -88,6 +89,7 @@
   <div class="field"><span>RAW 從相機 JPEG 的色調開始</span><input id="optCamLook" type="checkbox" checked></div>
   <div class="field"><span>拖曳時也用高品質預覽（較慢）</span><input id="optHQ" type="checkbox"></div>
   <div class="field"><span>顯示直方圖</span><input id="optHist" type="checkbox" checked></div>
+  <div class="field"><span>顯示向量示波器（含膚色線）</span><input id="optScope" type="checkbox" checked></div>
   <div id="menuInfo"></div>
   <div class="hdr"><span>關於</span></div>
   <div class="info" id="about"></div>

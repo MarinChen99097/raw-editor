@@ -101,10 +101,10 @@ node build.js   # 把 src/ 與 src/vendor/libraw.wasm 打包成 RawEditor.html
 - **曲線**：區域曲線（亮部／亮調／暗調／陰影＋三個分界）加上 RGB、紅、綠、藍點曲線。
 - **顏色**：HSL、點顏色（吸取顏色後單獨調整）、色調分級三區＋整體色輪與混合、相機校正（陰影色調、紅綠藍原色）。
 - **效果與細節**：暈影圓度與亮部優先、顆粒粗糙度、銳利化遮色。
-- **局部調整**：線性、放射狀、筆刷、天空、主體（AI）、背景（AI），可再用畫筆加入、橡皮擦減去；顏色範圍、亮度範圍；每個遮罩可調色相、降噪、色彩疊加與整體強度。
+- **局部調整**：線性、放射狀、筆刷、天空、主體（AI）、背景（AI）、膚色（AI：找出人臉，依每張臉自己的膚色選取臉、脖子、手），可再用畫筆加入、橡皮擦減去；顏色範圍、亮度範圍；每個遮罩可調色相、降噪、色彩疊加與整體強度。
 - **修復**：污點修復與仿製（自動挑選來源）、紅眼、寵物眼、自動偵測底片灰塵。
 - **幾何**：變形（垂直、水平、旋轉、長寬比、縮放、位移）、Upright（自動、水平、垂直、完整）、自動拉直、限制裁切、裁切參考線、電影長寬比。
-- **流程**：歷史紀錄（點一下回到那一步）、快照、選擇性貼上設定、剪裁警告（點直方圖）、批次匯出後一次存到相簿、PNG 16 位元匯出。
+- **流程**：歷史紀錄（點一下回到那一步）、快照、選擇性貼上設定、剪裁警告（點直方圖）、向量示波器（含膚色線；在「局部」選了遮罩時只顯示該遮罩範圍的顏色）、批次匯出後一次存到相簿、PNG 16 位元匯出。
 
 **AI 主體／背景**：第一次使用時會從網路下載 onnxruntime-web（約 1.8 MB）和 U²-Net-P 模型（約 4.6 MB），之後存在瀏覽器裡離線可用。運算全部在你的裝置上，照片不會上傳。iPhone 上單執行緒運算約 2–5 秒。沒有網路時會改用一般演算法。
 
@@ -125,6 +125,10 @@ LibRaw：LGPL 2.1 / CDDL 1.0（`src/vendor/`）。WebAssembly 建置來自 @colo
 ## AI 修圖
 
 「AI 自動」(光線分頁) uses the Image-Adaptive 3D LUT model (Zeng et al., TPAMI 2020, https://github.com/HuiZeng/Image-Adaptive-3DLUT, Apache-2.0; weights trained on MIT-Adobe FiveK, for personal non-commercial use). `models/ai3dlut.onnx` is the classifier exported to ONNX, `models/ai3dlut.bin` the three basis LUTs. It runs in the browser; nothing is uploaded.
+
+## 膚色遮罩（AI）
+
+「局部 → 遮罩 → 膚色（AI）」selects skin with MediaPipe Selfie Multiclass 256x256 (`models/selfie_multiclass.onnx`, Google, Apache-2.0, https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter; ONNX export from https://huggingface.co/senty-au/selfie_multiclass_256x256-ONNX), run on a square around each face found by YuNet; each face's own skin colour then trims the result. First use downloads the model once (16 MB, then cached for offline use); everything runs on the device.
 
 ## 去除瑕疵（AI）
 
