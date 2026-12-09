@@ -65,7 +65,7 @@ function friendlyError(e) {
 
 // ---------- state ----------
 const images = []; let cur = -1;
-const state = { zoom: 1, panX: 0, panY: 0, compare: 0, split: 0.5, cropMode: false, tab: 'light', hq: false, hist: true, scope: true, clipboard: null, previewData: null, busy: false,
+const state = { zoom: 1, panX: 0, panY: 0, compare: 0, split: 0.5, cropMode: false, tab: 'light', hq: false, hist: true, scope: true, focusPt: true, clipboard: null, previewData: null, busy: false,
   maskSel: -1, showMask: false, tool: { size: 20, feather: 60, flow: 100, erase: false, spotSize: 25, spotFeather: 50, dustSens: 30, blemSens: 50, healMode: 'heal' }, cursor: null };
 const TOOL_DEFAULTS = { size: 20, feather: 60, flow: 100, spotSize: 25, spotFeather: 50, dustSens: 30, blemSens: 50 };
 const SPOT_DEFAULTS = { size: 25, feather: 50, opacity: 100, pupil: 50, darken: 50 };
@@ -132,7 +132,7 @@ const KV = {
 };
 await KV.init();
 const userPresets = JSON.parse(localStorage.getItem('rawedit:presets') || '[]');
-try { state.hq = localStorage.getItem('rawedit:hq') === '1'; state.hist = localStorage.getItem('rawedit:hist') !== '0'; { const sc = localStorage.getItem('rawedit:scope'); state.scope = sc === null ? state.hist : sc !== '0'; } } catch { }
+try { state.hq = localStorage.getItem('rawedit:hq') === '1'; state.hist = localStorage.getItem('rawedit:hist') !== '0'; { const sc = localStorage.getItem('rawedit:scope'); state.scope = sc === null ? state.hist : sc !== '0'; } state.focusPt = localStorage.getItem('rawedit:focus') !== '0'; } catch { }
 
 // ---------- geometry ----------
 const M = (a, b, c, d, e, f) => [a, b, 0, c, d, 0, e, f, 1];
@@ -3125,9 +3125,31 @@ function frameToScreen(fx, fy) { // frame px (uncropped straightened frame) → 
   return [ox + fx * fit, oy + fy * fit];
 }
 function screenToFrame(sx, sy) { const G = currentGeometry(); const cw = view.width, ch = view.height; const fit = Math.min(cw / G.outW, ch / G.outH) * state.zoom; const ox = cw / 2 + state.panX - G.outW * fit / 2, oy = ch / 2 + state.panY - G.outH * fit / 2; return [(sx - ox) / fit, (sy - oy) / fit]; }
+// Where the camera focused (RAW only): the maker note gives it in the sensor frame, the orientation flag turns it like the picture
+function focusRects(im) {
+  const F = im.focus, f = im.meta ? im.meta.flip : 0, Lm = Math.max(im.fullW, im.fullH), sw = f & 4 ? im.fullH : im.fullW, sh = f & 4 ? im.fullW : im.fullH;
+  // a crop mode (DX, 16:9 ...) records the point against a frame that is not the decoded picture: show nothing, not a wrong place
+  if (Math.abs(F.fw - sw) > 0.02 * sw || Math.abs(F.fh - sh) > 0.02 * sh) return [];
+  return F.pts.map(p => {
+    let x = f & 1 ? 1 - p.x : p.x, y = f & 2 ? 1 - p.y : p.y, w = p.w, h = p.h;
+    if (f & 4) { [x, y] = [y, x]; [w, h] = [h, w]; }
+    return { x: x * im.fullW / Lm, y: y * im.fullH / Lm, w: w * im.fullW / Lm, h: h * im.fullH / Lm };
+  });
+}
+function drawFocus(ctx, im) {
+  const rs = focusRects(im); if (!rs.length) return;
+  const dpr = Math.min(devicePixelRatio || 1, 2), G = currentGeometry(), Lm = Math.max(im.fullW, im.fullH); // the geometry once, not per corner
+  const fit = Math.min(view.width / G.outW, view.height / G.outH) * state.zoom, ox = view.width / 2 + state.panX - G.outW * fit / 2, oy = view.height / 2 + state.panY - G.outH * fit / 2;
+  const persp = G.m[2] || G.m[5] || G.m[8] !== 1, R = persp ? H3.inv([G.m[0], G.m[3], G.m[6], G.m[1], G.m[4], G.m[7], G.m[2], G.m[5], G.m[8]]) : null;
+  const pt = (x, y) => { const o = R ? H3.ap(R, x * Lm, y * Lm) : invMap(G.m, x * Lm, y * Lm); return [ox + o[0] * fit, oy + o[1] * fit]; };
+  ctx.beginPath();
+  for (const r of rs) [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(([a, b], i) => { const q = pt(r.x + a * r.w / 2, r.y + b * r.h / 2); if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); if (i === 3) ctx.closePath(); });
+  ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = 4 * dpr; ctx.stroke(); ctx.strokeStyle = '#ff3b30'; ctx.lineWidth = 2 * dpr; ctx.stroke();
+}
 function drawOverlay() {
   const ctx = overlay.getContext('2d'); ctx.clearRect(0, 0, overlay.width, overlay.height);
   const im = CUR(); if (!im || !im.fullW) return;
+  if (state.focusPt && im.focus && state.tab !== 'local' && state.tab !== 'heal' && state.previewData && state.previewData.imId === im.id) drawFocus(ctx, im); // not over the previous photo while this one loads
   if (state.tab === 'local') { drawLocalOverlay(ctx); return; }
   if (state.tab === 'heal') { drawHealOverlay(ctx); return; }
   if (!state.cropMode) return;
@@ -3496,6 +3518,7 @@ async function addFiles(files) {
 // metadata of a decode result: lens corrections (embedded in the file, else lensfun) and the settings the camera wrote
 async function takeDecodeMeta(im, r) {
   im.meta = r.meta; if (im.file._isImage) { im.lensMD = null; return; }
+  im.focus = r.focus || null;
   noteCameraSettings(im, r.camSettings);
   im.lensMD = r.lensMD || await lensfunFor(r.meta) || null;
 }
@@ -3802,6 +3825,11 @@ $('#mImportPresets').onclick = () => { const inp = el('input', { type: 'file', m
 $('#optCamLook').checked = camLookOn; $('#optCamLook').onchange = e => { camLookOn = e.target.checked; try { localStorage.setItem('rawedit:camlook', camLookOn ? '1' : '0'); } catch { } };
 $('#optHQ').checked = state.hq; $('#optHQ').onchange = e => { state.hq = e.target.checked; try { localStorage.setItem('rawedit:hq', state.hq ? '1' : '0'); } catch { } };
 $('#optScope').checked = state.scope; $('#optScope').onchange = e => { state.scope = e.target.checked; try { localStorage.setItem('rawedit:scope', state.scope ? '1' : '0'); } catch { } updateHistogram(); };
+$('#optFocus').checked = state.focusPt; $('#optFocus').onchange = e => {
+  state.focusPt = e.target.checked; try { localStorage.setItem('rawedit:focus', state.focusPt ? '1' : '0'); } catch { } drawOverlay();
+  const im = CUR(); if (!state.focusPt || !im || !im.meta) return; // still decoding: the box shows up by itself
+  if (im.file._isImage) toast('對焦點只有 RAW 檔才讀得到'); else if (!im.focus) toast('這張照片沒有記錄對焦點（手動對焦，或這台相機的格式還讀不到）'); else if (!focusRects(im).length) toast('這張是用裁切模式拍的，對焦點位置對不上，先不顯示');
+};
 $('#optHist').checked = state.hist; $('#optHist').onchange = e => { state.hist = e.target.checked; try { localStorage.setItem('rawedit:hist', state.hist ? '1' : '0'); } catch { } updateHistogram(); };
 $('#btnUndo').onclick = undo; $('#btnRedo').onclick = redo;
 addEventListener('keydown', e => {

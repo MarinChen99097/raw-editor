@@ -145,3 +145,60 @@ function readLensMeta(ab) {
   } catch (e) { }
   return null;
 }
+// Where the camera focused, from the maker note -> { pts: [{x, y, w, h}], fw, fh } (centre and size, 0..1 of the sensor frame before the
+// orientation flag turns it; fw x fh is the frame in pixels, so the caller can tell a crop mode, where the frame is not the picture) or null. Tag layouts follow exiftool: Nikon AFInfo2 (0x00b7), Sony FocusLocation (0x2027), Canon AFInfo2 (0x0026).
+function ifdTags(ab, ifd, base, le, wanted) {
+  const dv = new DataView(ab), n = ab.byteLength, out = {}; if (ifd + 2 > n) return out;
+  const cnt = dv.getUint16(ifd, le); if (cnt > 1000 || ifd + 2 + cnt * 12 > n) return out;
+  for (let i = 0; i < cnt; i++) {
+    const e = ifd + 2 + i * 12, tag = dv.getUint16(e, le); if (!wanted.includes(tag)) continue;
+    const type = dv.getUint16(e + 2, le), count = dv.getUint32(e + 4, le), bytes = (TIFF_SIZES[type] || 1) * count;
+    const off = bytes <= 4 ? e + 8 : base + dv.getUint32(e + 8, le); if (off + bytes <= n && count < 1e5) out[tag] = { off, count, bytes };
+  }
+  return out;
+}
+function readFocus(ab) {
+  try {
+    const dv = new DataView(ab), u8 = new Uint8Array(ab), str = (o, n) => String.fromCharCode(...u8.subarray(o, o + n));
+    const box = (W, H, x, y, w, h) => W > 0 && H > 0 && x > 0 && y > 0 && x < W && y < H ? { x: x / W, y: y / H, w: w > 0 && w < W ? w / W : 0.03, h: h > 0 && h < H ? h / H : 0.03 * W / H } : null;
+    // Canon AFInfo2: int16 list - size, area mode, points, valid, image w h, AF frame w h, then widths, heights, x, y (from the centre, y up), in-focus bits
+    const canon = (o, count, le, model) => {
+      const g = i => dv.getUint16(o + i * 2, le), s = i => dv.getInt16(o + i * 2, le); const n = g(2), W = g(6), H = g(7);
+      if (!n || !W || !H || count < 8 + 4 * n + Math.ceil(n / 16)) return null; const pts = [];
+      const up = /PowerShot/i.test(model) ? -1 : 1, iw = g(4), ih = g(5); // y runs upwards on EOS bodies, downwards on PowerShot
+      if (!iw || !ih || Math.abs(W * ih - H * iw) > 0.02 * W * ih) return null;
+      for (let i = 0; i < n && pts.length < 64; i++) {
+        if (!(g(8 + 4 * n + (i >> 4)) >> (i & 15) & 1)) continue;
+        const b = box(W, H, W / 2 + s(8 + 2 * n + i), H / 2 - up * s(8 + 3 * n + i), g(8 + i), g(8 + n + i)); if (b) pts.push(b);
+      }
+      return pts.length ? { pts, fw: iw, fh: ih } : null;
+    };
+    if (str(4, 8) === 'ftypcrx ') { // CR3: the maker note is the CMT3 box, a small TIFF of its own
+      const end = Math.min(u8.length - 16, 1 << 17);
+      let model = '';
+      for (let i = 8; i < end; i++) if (u8[i] === 0x43 && u8[i + 1] === 0x4d && u8[i + 2] === 0x54) {
+        if (u8[i + 3] === 0x31) { const m = pickTag(tiffWalk(ab, i + 4, [0x110], 1), 0x110); if (m && m.vals) model = String.fromCharCode(...m.vals); }
+        if (u8[i + 3] === 0x33) { const a = pickTag(tiffWalk(ab, i + 4, [0x26], 1), 0x26); return a ? canon(a.off, a.count, a.le, model) : null; }
+      }
+      return null;
+    }
+    const f = tiffWalk(ab, 0, [0x10f, 0x110, 0x927c, 0xc612]), mn = pickTag(f, 0x927c); if (!mn || !f[0x10f] || !f[0x10f][0].vals) return null;
+    if (f[0xc612]) return null; // DNG: the maker note was copied, its offsets no longer point into this file
+    const make = String.fromCharCode(...f[0x10f][0].vals).toUpperCase(), le = mn.le;
+    if (make.startsWith('NIKON') && str(mn.off, 5) === 'Nikon') {
+      const a = pickTag(tiffWalk(ab, mn.off + 10, [0xb7]), 0xb7); if (!a || a.bytes < 30) return null;
+      const ver = str(a.off, 4); let o = -1;
+      if (ver === '0100') o = u8[a.off + 4] ? 16 : -1; else if (ver === '0101') o = 70; else if (ver[1] === '3') o = 42; else if (ver[1] === '4') o = 62;
+      if (o < 0 || o + 12 > a.bytes) return null; // phase-detect DSLRs only say which point of the viewfinder array, not where it is
+      const g = k => dv.getUint16(a.off + o + k, a.le), b = box(g(0), g(2), g(4), g(6), g(8), g(10));
+      return b ? { pts: [b], fw: g(0), fh: g(2) } : null;
+    }
+    if (make.startsWith('SONY')) {
+      const t = ifdTags(ab, mn.off + (str(mn.off, 4) === 'SONY' ? 12 : 0), 0, le, [0x2027, 0x2037]), a = t[0x2027]; if (!a || a.count < 4) return null;
+      const g = k => dv.getUint16(a.off + k, le), z = t[0x2037], zs = z && z.bytes >= 4 ? [dv.getUint16(z.off, le), dv.getUint16(z.off + 2, le)] : [0, 0];
+      const b = box(g(0), g(2), g(4), g(6), zs[0], zs[1]); return b ? { pts: [b], fw: g(0), fh: g(2) } : null;
+    }
+    if (make.startsWith('CANON')) { const a = ifdTags(ab, mn.off, 0, le, [0x26])[0x26]; return a ? canon(a.off, a.count, le, f[0x110] && f[0x110][0].vals ? String.fromCharCode(...f[0x110][0].vals) : '') : null; }
+  } catch (e) { }
+  return null;
+}

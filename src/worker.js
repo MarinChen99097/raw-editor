@@ -73,7 +73,7 @@ self.onmessage = async (e) => {
       const out = { timings: {} };
       // Nikon lossless NEF: decode the Huffman strip in JS (much faster than LibRaw in wasm), hand LibRaw an uncompressed NEF
       if (isJxlDng(buffer)) throw new Error('JXL_DNG');
-      const lensMD = readLensMeta(buffer), camSettings = readCameraDefaults(buffer);
+      const lensMD = readLensMeta(buffer), camSettings = readCameraDefaults(buffer); const focus = readFocus(buffer);
       let input = buffer;
       if (!opts.thumbOnly && !opts.noFast) { const fast = nikonFastRepack(buffer); if (fast) { input = fast; out.fastPath = 'nikon-lossless'; out.timings.fastDecode = performance.now() - t0; } }
       const lr = M._libraw_init(0);
@@ -92,7 +92,7 @@ self.onmessage = async (e) => {
           camMul: [0, 1, 2, 3].map(i => M._libraw_get_cam_mul(lr, i)), preMul: [0, 1, 2, 3].map(i => M._libraw_get_pre_mul(lr, i)),
           isFoveon: !!M._libraw_get_is_foveon(lr)
         });
-        out.lensMD = lensMD; if (camSettings) out.camSettings = camSettings;
+        out.lensMD = lensMD; if (camSettings) out.camSettings = camSettings; if (focus) out.focus = focus;
         // Embedded preview JPEG (fast path for instant display)
         if (opts.wantThumb) {
           const t = performance.now();
