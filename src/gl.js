@@ -293,7 +293,7 @@ class Renderer {
   }
   setCurveLUT(lut /* Float32Array 256*4, 0..1 */) {
     const gl = this.gl; gl.bindTexture(gl.TEXTURE_2D, this.curveTex); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    const f = lut instanceof Float32Array ? lut : Float32Array.from(lut, v => v / 255);
+    const f = lut instanceof Float32Array ? lut : Float32Array.from(lut, v => v / 255); this.curveLut = f; // what is set now, for a caller that has to put it back
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.FLOAT, f);
   }
   // Brush masks: RGBA8 texture, one mask per channel, covering the whole (lens-corrected) image.

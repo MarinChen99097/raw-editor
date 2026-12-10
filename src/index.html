@@ -84,6 +84,11 @@
   <div class="hint" id="backupInfo"></div>
   <div class="toolbar"><button id="mBackup" title="所有照片的調整、快照、我的預設集和偏好設定，存成一個檔案（手機會跳出分享選單，選「儲存到檔案」）">備份全部</button><button id="mRestore" title="選一個「備份全部」產生的檔案">從備份還原</button><button id="mOpenDir" style="display:none" title="開啟一個資料夾裡的照片；每張的調整會自動存成照片旁的同名 .json">開啟資料夾（自動存設定檔）</button></div>
   <div class="hint" id="mOpenDirHint" style="display:none">用「開啟資料夾」開的照片，調整會自動寫成照片旁的同名 .json，換裝置時跟著照片走。</div>
+  <div class="hdr"><span>留在 App 裡的照片</span></div>
+  <div class="field"><span>開過的照片留在 App 裡（下次打開直接看到）</span><input id="optKeep" type="checkbox" checked></div>
+  <div class="hint" id="libInfo"></div>
+  <div class="toolbar"><button id="mLibForget" title="把目前這張從 App 移除：刪掉留在 App 裡的原檔和預覽小圖，你原本的檔案和調整設定不會動">移除這張</button><button id="mLibClear" class="danger" title="刪掉所有留在 App 裡的原檔來騰出空間；調整設定和預覽小圖會留著">清除全部原檔</button></div>
+  <div class="hint">每張 RAW 會佔用和原檔一樣大的空間。瀏覽器的資料太久沒用可能被系統清掉；把這個網頁「加入主畫面」比較不會，重要的調整仍請定期「備份全部」（備份檔會帶上預覽小圖）。</div>
   <div class="hdr"><span>預設集檔案</span></div>
   <div class="toolbar"><button id="mExportPresets">匯出我的預設集</button><button id="mImportPresets" title="可以一次選多個檔：本程式匯出的 .json，或 Lightroom 的 .xmp、.lrtemplate、帶有設定的 .dng">匯入預設集（含 Lightroom）</button></div>
   <div class="hdr"><span>工具</span></div>

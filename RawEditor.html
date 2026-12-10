@@ -472,6 +472,11 @@ button:focus-visible, [role="slider"]:focus-visible, select:focus-visible, input
   <div class="hint" id="backupInfo"></div>
   <div class="toolbar"><button id="mBackup" title="所有照片的調整、快照、我的預設集和偏好設定，存成一個檔案（手機會跳出分享選單，選「儲存到檔案」）">備份全部</button><button id="mRestore" title="選一個「備份全部」產生的檔案">從備份還原</button><button id="mOpenDir" style="display:none" title="開啟一個資料夾裡的照片；每張的調整會自動存成照片旁的同名 .json">開啟資料夾（自動存設定檔）</button></div>
   <div class="hint" id="mOpenDirHint" style="display:none">用「開啟資料夾」開的照片，調整會自動寫成照片旁的同名 .json，換裝置時跟著照片走。</div>
+  <div class="hdr"><span>留在 App 裡的照片</span></div>
+  <div class="field"><span>開過的照片留在 App 裡（下次打開直接看到）</span><input id="optKeep" type="checkbox" checked></div>
+  <div class="hint" id="libInfo"></div>
+  <div class="toolbar"><button id="mLibForget" title="把目前這張從 App 移除：刪掉留在 App 裡的原檔和預覽小圖，你原本的檔案和調整設定不會動">移除這張</button><button id="mLibClear" class="danger" title="刪掉所有留在 App 裡的原檔來騰出空間；調整設定和預覽小圖會留著">清除全部原檔</button></div>
+  <div class="hint">每張 RAW 會佔用和原檔一樣大的空間。瀏覽器的資料太久沒用可能被系統清掉；把這個網頁「加入主畫面」比較不會，重要的調整仍請定期「備份全部」（備份檔會帶上預覽小圖）。</div>
   <div class="hdr"><span>預設集檔案</span></div>
   <div class="toolbar"><button id="mExportPresets">匯出我的預設集</button><button id="mImportPresets" title="可以一次選多個檔：本程式匯出的 .json，或 Lightroom 的 .xmp、.lrtemplate、帶有設定的 .dng">匯入預設集（含 Lightroom）</button></div>
   <div class="hdr"><span>工具</span></div>
@@ -2586,7 +2591,7 @@ class Renderer {
   }
   setCurveLUT(lut /* Float32Array 256*4, 0..1 */) {
     const gl = this.gl; gl.bindTexture(gl.TEXTURE_2D, this.curveTex); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    const f = lut instanceof Float32Array ? lut : Float32Array.from(lut, v => v / 255);
+    const f = lut instanceof Float32Array ? lut : Float32Array.from(lut, v => v / 255); this.curveLut = f; // what is set now, for a caller that has to put it back
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.FLOAT, f);
   }
   // Brush masks: RGBA8 texture, one mask per channel, covering the whole (lens-corrected) image.
@@ -3036,6 +3041,54 @@ const KV = {
   fail(e) { console.error('storage', e); if (this.warned) return; this.warned = true; toast('瀏覽器的儲存空間不足或無法寫入，這次的調整沒有存起來。請到「更多 → 備份全部」存成檔案。', 9000, { kind: 'err' }); },
 };
 await KV.init();
+// ---------- library: the photos opened before stay in this browser ----------
+// A database of its own: 'file' holds each original as it was opened, 'prev' a small JPEG of the edited result (what is left to
+// look at when the original is gone, and what a backup carries), 'meta' one record per photo, also kept in memory.
+const LIB = {
+  db: null, m: new Map(), on: true, full: false, q: Promise.resolve(),
+  async init() {
+    try { this.on = localStorage.getItem('rawedit:keep') !== '0'; } catch { }
+    try {
+      this.db = await new Promise((res, rej) => { const r = indexedDB.open('rawedit-lib', 1); r.onupgradeneeded = () => { for (const n of ['meta', 'file', 'prev']) r.result.createObjectStore(n); }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); r.onblocked = () => rej(new Error('blocked')); });
+      await new Promise((res, rej) => { const tx = this.db.transaction('meta'), c = tx.objectStore('meta').openCursor(); c.onsuccess = () => { const cur = c.result; if (cur) { this.m.set(cur.key, cur.value); cur.continue(); } }; tx.oncomplete = res; tx.onerror = tx.onabort = () => rej(tx.error); });
+    } catch (e) { console.warn('photo library unavailable', e); this.db = null; }
+  },
+  tx(stores, mode, fn) { return new Promise((res, rej) => { let out; try { const t = this.db.transaction(stores, mode); out = fn(...stores.map(n => t.objectStore(n))); t.oncomplete = () => res(out instanceof IDBRequest ? out.result : out); t.onerror = t.onabort = () => rej(t.error || new Error('aborted')); } catch (e) { rej(e); } }); },
+  get(store, k) { return this.tx([store], 'readonly', st => st.get(k)); },
+  // the original of a photo just opened, one at a time (each is tens of MB)
+  // the original of a photo just opened, one at a time (each is tens of MB). Writes of one record go through one queue, each
+  // reading the record as it is when its turn comes; a photo the user removed (gone) is not written again behind their back
+  gone: new Set(),
+  keep(im) { if (!this.db || !this.on || this.full || im.file._lib || im.file._preview) return; this.q = this.q.then(() => this.keep1(im)).catch(() => { }); },
+  async keep1(im) {
+    const f = im.file, k = im.key, old = this.m.get(k); if (!this.on || this.full || this.gone.has(k) || (old && old.hasFile)) return;
+    const meta = Object.assign({ t: Date.now() }, old, { name: f.name, size: f.size, lastModified: f.lastModified, type: f.type, hasFile: true });
+    try { await this.tx(['meta', 'file'], 'readwrite', (m, fl) => { fl.put(f, k); m.put(meta, k); }); this.m.set(k, meta); libInfo(); }
+    catch (e) {
+      console.warn('keep', f.name, e); if (!e || e.name !== 'QuotaExceededError') return; // a file that cannot be read (moved, a cloud placeholder): only this one is skipped
+      this.full = true; toast('儲存空間不足，新開的照片沒辦法留在 App 裡。可以到「更多」清除已存的原檔。', 8000, { kind: 'err' });
+    }
+  },
+  putPrev(k, blob, thumb, base) { if (!this.db) return Promise.resolve(); return this.q = this.q.then(() => this.putPrev1(k, blob, thumb, base)).catch(() => { }); },
+  async putPrev1(k, blob, thumb, base) {
+    if (this.gone.has(k)) return; const meta = Object.assign({ t: Date.now(), hasFile: false }, base, this.m.get(k), { hasPrev: true }); if (thumb) meta.thumb = thumb;
+    try { await this.tx(['meta', 'prev'], 'readwrite', (m, pv) => { pv.put(blob, k); m.put(meta, k); }); this.m.set(k, meta); } catch (e) { console.warn('preview', e); }
+  },
+  async remove(k) { this.gone.add(k); this.m.delete(k); if (this.db) try { await this.tx(['meta', 'file', 'prev'], 'readwrite', (m, f, p) => { m.delete(k); f.delete(k); p.delete(k); }); } catch (e) { console.warn(e); } },
+  // the originals go, the small previews (and the edits, which live elsewhere) stay
+  async dropFiles() {
+    const put = [], del = []; for (const [k, v] of this.m) { if (v.hasPrev) put.push([k, Object.assign({}, v, { hasFile: false })]); else del.push(k); }
+    await this.tx(['meta', 'file'], 'readwrite', (m, f) => { f.clear(); for (const [k, v] of put) m.put(v, k); for (const k of del) m.delete(k); });
+    for (const [k, v] of put) this.m.set(k, v); for (const k of del) this.m.delete(k); // memory follows only once the database has it
+  },
+  stats() { let n = 0, bytes = 0, pv = 0; for (const v of this.m.values()) { if (v.hasFile) { n++; bytes += v.size || 0; } else if (v.hasPrev) pv++; } return { n, bytes, pv }; },
+};
+await LIB.init();
+const libPre = k => k.slice(0, k.lastIndexOf('|') + 1); // name|size| : the same file with another modification time
+function libInfo() {
+  const b = $('#libInfo'); if (!b) return; const { n, bytes, pv } = LIB.stats(), gb = bytes / 1073741824;
+  b.textContent = !LIB.db ? '這個瀏覽器（或無痕模式）沒辦法把照片留在 App 裡。' : (n ? `App 裡留有 ${n} 張原檔，共 ${gb >= 1 ? gb.toFixed(1) + ' GB' : Math.round(bytes / 1048576) + ' MB'}。` : '目前沒有留在 App 裡的原檔。') + (pv ? `另有 ${pv} 張只剩預覽小圖。` : '');
+}
 const userPresets = JSON.parse(localStorage.getItem('rawedit:presets') || '[]');
 try { state.hq = localStorage.getItem('rawedit:hq') === '1'; state.hist = localStorage.getItem('rawedit:hist') !== '0'; { const sc = localStorage.getItem('rawedit:scope'); state.scope = sc === null ? state.hist : sc !== '0'; } state.focusPt = localStorage.getItem('rawedit:focus') !== '0'; } catch { }
 
@@ -5964,6 +6017,10 @@ function updateUndoButtons() { const im = CUR(); $('#btnUndo').disabled = !im ||
 // Every change is saved by itself: in the browser's storage, and for a photo opened through 「開啟資料夾」 also as the same-name
 // .json beside it (written a little later, so a slider drag is one write).
 function saveEdits(im) {
+  if (im.file._preview) { // a stand-in for a missing original: nothing of it is kept, and the user is told so at the first change
+    if (!im._prevWarned) { im._prevWarned = true; toast('這是預覽小圖，在它上面的調整不會保存。要繼續修請開啟原檔。', 6000); } return;
+  }
+  schedulePrev(im);
   clearTimeout(im._saveT); im._saveT = setTimeout(() => { try { KV.set('rawedit:edit:' + im.key, JSON.stringify(stripAmount(im.params))); } catch (e) { KV.fail(e); } }, 300);
   if (im.file && im.file._dir) { clearTimeout(im._sideT); im._sideT = setTimeout(() => writeSidecar(im), 1500); }
 }
@@ -6391,7 +6448,7 @@ $('#fileInput').addEventListener('change', e => { addFiles([...e.target.files]);
 const vw = $('#viewwrap');
 vw.addEventListener('dragover', e => { e.preventDefault(); }); vw.addEventListener('drop', e => { e.preventDefault(); addFiles([...e.dataTransfer.files]); });
 const RAW_EXT = /\.(arw|srf|sr2|nef|nrw|raf|dng|cr2|cr3|crw|orf|rw2|pef|srw|x3f|3fr|fff|iiq|rwl|raw|mrw|erf|kdc|dcr|mos|mef)$/i;
-async function addFiles(files) {
+async function addFiles(files, opts = {}) {
   const jsons = files.filter(f => /\.json$/i.test(f.name)); const raws = []; let skipped = 0;
   for (const f of files) {
     if (/\.json$/i.test(f.name)) continue;
@@ -6407,18 +6464,74 @@ async function addFiles(files) {
   if (!raws.length && jsons.length && CUR()) { const j = [...sidecars.values()][0]; applyLoadedSettings(j); return; }
   let firstNew = -1;
   for (const f of raws) {
-    if (images.some(i => i.key === imgKey(f))) continue;
+    const dup = images.find(i => i.key === imgKey(f));
+    if (dup) { // already here (kept in the App since last time): opened from a folder now, it writes its .json there again, from the edits it has
+      if (f._dir && !dup.file._dir) { dup.file._dir = f._dir; if (dup.edited) writeSidecar(dup); }
+      continue;
+    }
+    if (!f._preview) for (let i = images.length - 1; i >= 0; i--) if (images[i].file._preview && libPre(images[i].file._preview) === libPre(imgKey(f))) { // the original is back: its stand-in goes
+      LIB.remove(images[i].file._preview); images.splice(i, 1); if (cur > i) cur--; if (firstNew > i) firstNew--;
+    }
     const base = f.name.replace(/\.[^.]+$/, '').toLowerCase();
     const side = sidecars.get(base) || sidecars.get(f.name.toLowerCase());
     const saved = loadEdits(imgKey(f));
     const params = side ? mergeParams(side.params || side) : (saved || clone(defaultsFor(f)));
-    const im = { id: Math.random().toString(36).slice(2), file: f, name: f.name, key: imgKey(f), params, hist: [JSON.stringify(params)], hi: 0, edited: !!(side || saved), meta: null, thumbUrl: null, fullW: 0, fullH: 0, look: loadLook(imgKey(f)) };
+    const im = { id: Math.random().toString(36).slice(2), file: f, name: f.name, key: imgKey(f), params, hist: [JSON.stringify(params)], hi: 0, edited: !!(side || saved), meta: null, thumbUrl: f._thumb || null, fullW: 0, fullH: 0, look: loadLook(imgKey(f)) };
     images.push(im); if (firstNew < 0) firstNew = images.length - 1;
-    makeThumb(im);
+    if (!im.thumbUrl) makeThumb(im);
+    LIB.gone.delete(im.key); LIB.keep(im);
   }
   $('#drop').style.display = 'none'; app.classList.remove('empty'); $('#filmstrip').classList.toggle('hidden', images.length < 2);
   updateFilmstrip();
-  if (firstNew >= 0) selectImage(firstNew);
+  const want = opts.select ? images.findIndex(i => i.key === opts.select) : -1;
+  if (firstNew >= 0 && !(opts.restore && CUR())) selectImage(want >= 0 ? want : firstNew); // the photos coming back at start never pull the view off one opened meanwhile
+}
+// At start: the photos kept in the App come back, the one looked at last in front. A photo whose original is gone (cleared, or
+// the backup came from another device) comes back as its small preview, until the original is opened again.
+async function restoreLibrary() {
+  if (!LIB.db || !LIB.on || !LIB.m.size) return;
+  const metas = [...LIB.m].map(([k, v]) => Object.assign({ k }, v)).sort((a, b) => a.t - b.t), files = [];
+  const have = new Set(metas.filter(v => v.hasFile).map(v => libPre(v.k)));
+  for (const v of metas) {
+    try {
+      if (v.hasFile) {
+        const b = await LIB.get('file', v.k);
+        if (b) { const f = new File([b], v.name, { type: v.type || '', lastModified: v.lastModified }); f._lib = true; f._thumb = v.thumb; files.push(f); continue; }
+        v.hasFile = false; have.delete(libPre(v.k)); const m = LIB.m.get(v.k); m.hasFile = false; LIB.tx(['meta'], 'readwrite', st => st.put(m, v.k)).catch(() => { });
+      }
+      if (have.has(libPre(v.k))) { LIB.remove(v.k); continue; }
+      const b = v.hasPrev && await LIB.get('prev', v.k); if (!b) { LIB.remove(v.k); continue; }
+      const f = new File([b], v.name.replace(/\.[^.]+$/, '') + '（預覽）.jpg', { type: 'image/jpeg', lastModified: v.lastModified || 0 }); f._preview = v.k; f._thumb = v.thumb; files.push(f);
+    } catch (e) { console.warn('library', v.name, e); }
+  }
+  libInfo(); if (!files.length) return;
+  let last = null; try { last = localStorage.getItem('rawedit:last'); } catch { }
+  await addFiles(files, { select: last, restore: true });
+}
+// A small JPEG of the photo as it is edited now, a moment after the last change: 1600 px, from the preview render
+function schedulePrev(im) { if (!LIB.db || !LIB.on || im.file._preview) return; clearTimeout(im._prevT); im._prevT = setTimeout(() => makePrev(im), 2500); }
+async function makePrev(im) {
+  if (CUR() !== im || !renderer.src || glDown() || state.busy || !state.previewData || state.previewData.imId !== im.id) return;
+  const snap = JSON.stringify(im.params); if (im._prevSnap === snap) return;
+  // an AI job or a look fit may have a trial curve or colour table set while it waits: render with this photo's own, then put theirs back
+  const curve0 = renderer.curveLut, cam0 = renderer.camLut ? renderer.camLut.data : null;
+  let r; try {
+    const G = geometry(im.params.geo, im.fullW, im.fullH), U = uniformsFromParams(im.params, im, {}); U.showMask = -1; U.clipWarn = 0;
+    renderer.setCurveLUT(curveLUTFor(im.params)); renderer.setCamLUT(activeLut(im), CAM_LUT_N);
+    r = renderer.readSmall(U, G, 1600, 'keep');
+  } catch (e) { console.warn('preview', e); return; } finally { if (curve0) renderer.setCurveLUT(curve0); renderer.setCamLUT(cam0, CAM_LUT_N); renderer._del(renderer.keep); renderer.keep = null; } // the render target is not held on to (phone GPU memory)
+  const cv = rgbaCanvas(r), blob = await new Promise(res => cv.toBlob(res, 'image/jpeg', 0.82)); if (!blob) return;
+  const t = document.createElement('canvas'); t.width = 240; t.height = Math.max(1, Math.round(240 * cv.height / cv.width)); t.getContext('2d').drawImage(cv, 0, 0, t.width, t.height);
+  if (LIB.gone.has(im.key)) return; im._prevSnap = snap; const f = im.file;
+  await LIB.putPrev(im.key, blob, t.toDataURL('image/jpeg', 0.7), { name: f.name, size: f.size, lastModified: f.lastModified, type: f.type }); libInfo();
+}
+// The current photo leaves the App: its original and preview are deleted here (the file it was opened from is untouched)
+async function forgetCurrent() {
+  const im = CUR(); if (!im) return;
+  if (!confirm(`把「${im.name}」從 App 移除？\n只會刪掉留在 App 裡的這一份和預覽小圖；你原本的檔案和這張的調整設定都不會動。`)) return;
+  clearTimeout(im._prevT); await LIB.remove(im.file._preview || im.key);
+  if (images.length <= 1) { location.reload(); return; }
+  const i = cur; images.splice(i, 1); cur = -1; $('#modalMenu').classList.remove('on'); libInfo(); selectImage(Math.min(i, images.length - 1));
 }
 // metadata of a decode result: lens corrections (embedded in the file, else lensfun) and the settings the camera wrote
 async function takeDecodeMeta(im, r) {
@@ -6486,7 +6599,8 @@ async function selectImage(i) {
     ti.style.display = 'none';
     curveEd.setCurves(im.params.curves); renderer.setCurveLUT(curveLUTFor(im.params));
     fitCanvas(); fitView(); refreshLensUI(); refreshLocalUI(); requestRender(false); showInfo(); $('#btnExport').disabled = false;
-    schedulePresetThumbs();
+    schedulePresetThumbs(); schedulePrev(im); try { localStorage.setItem('rawedit:last', im.key); } catch { }
+    if (im.file._preview && !selectImage.prevHint) { selectImage.prevHint = true; toast('這張的原檔不在這台裝置上，看到的是調整後的預覽小圖。開啟原檔就能繼續修。', 7000); }
     $('#finfo').textContent = exifLine(im); $('#finfo').title = $('#finfo').dataset.dims = `${im.fullW}×${im.fullH} · 預覽 ${r.width}×${r.height} · ${(r.timings.total / 1000).toFixed(1)}s`;
     status('');
     if (im.file._isImage && IS_IOS && /\.jpe?g$/i.test(im.name) && !selectImage.iosHint) { selectImage.iosHint = true; toast('提示：從「照片圖庫」選的照片，iPhone 一律轉成 JPEG 給網頁，RAW 也會被轉。要修 RAW 請按＋選「選擇檔案」。', 8000); }
@@ -6614,25 +6728,52 @@ async function saveFileOut(blob, name) {
   }
   download(blob, name); return true;
 }
+const PREV_CAP = 60 * 1048576;
 async function backupAll() {
   const kv = {}, prefs = {}; for (const [k, v] of KV.m) kv[k] = v;
   try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith('rawedit:') && !KV_BIG.test(k)) prefs[k] = localStorage.getItem(k); } } catch { }
   const d = new Date(), name = `raw-editor-backup-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}.json`;
-  if (!await saveFileOut(new Blob([JSON.stringify({ app: 'RAW Editor', backup: 1, date: d.toISOString(), kv, prefs })], { type: 'application/json' }), name)) return;
+  // the small previews go along, so a photo can be looked at where its original is not; written piece by piece, not as one huge string
+  const parts = [JSON.stringify({ app: 'RAW Editor', backup: 1, date: d.toISOString(), kv, prefs }).slice(0, -1), ',"previews":{']; let np = 0;
+  // newest first, up to PREV_CAP bytes: restoring reads the whole file into memory, which a phone only does up to a point
+  let room = PREV_CAP, left = 0;
+  if (LIB.db) for (const [k, v] of [...LIB.m].sort((a, b) => (b[1].t || 0) - (a[1].t || 0))) {
+    if (!v.hasPrev) continue; if (room <= 0) { left++; continue; } let b = null; try { b = await LIB.get('prev', k); } catch { } if (!b) continue;
+    const url = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = () => res(''); fr.readAsDataURL(b); }); if (!url) continue; room -= url.length;
+    parts.push((np++ ? ',' : '') + JSON.stringify(k) + ':' + JSON.stringify({ name: v.name, size: v.size, lastModified: v.lastModified, type: v.type, t: v.t, thumb: v.thumb }).slice(0, -1) + ',"jpg":"', url.slice(url.indexOf(',') + 1), '"}');
+  }
+  parts.push('}}');
+  if (!await saveFileOut(new Blob(parts, { type: 'application/json' }), name)) return;
   try { localStorage.setItem(BACKUP_AT, String(Date.now())); } catch { } backupInfo();
-  toast(`已備份 ${Object.keys(kv).filter(k => k.startsWith('rawedit:edit:')).length} 張照片的調整和預設集` + (IS_TOUCH ? '' : '；請把檔案放到雲端或另一顆硬碟'), 5000, { kind: 'ok' });
+  toast(`已備份 ${Object.keys(kv).filter(k => k.startsWith('rawedit:edit:')).length} 張照片的調整和預設集` + (np ? `、${np} 張預覽小圖` : '') + (left ? `（較舊的 ${left} 張小圖沒放進去，避免備份檔太大）` : '') + (IS_TOUCH ? '' : '；請把檔案放到雲端或另一顆硬碟'), 5000, { kind: 'ok' });
 }
 async function restoreBackup(file) {
   let j; try { j = JSON.parse(await file.text()); } catch { toast('讀取失敗：不是備份檔'); return; }
   if (!j || !j.backup || !j.kv) { toast('讀取失敗：這不是「備份全部」產生的檔案'); return; }
   const ks = Object.keys(j.kv).filter(k => KV_BIG.test(k)), n = ks.filter(k => k.startsWith('rawedit:edit:')).length;
-  if (!confirm(`還原 ${n} 張照片的調整` + (j.prefs && j.prefs['rawedit:presets'] ? '、我的預設集' : '') + '和偏好設定？\n同一張照片在這台裝置上的調整會被備份裡的取代，其他照片不受影響。完成後會重新載入頁面。')) return;
+  if (!confirm(`還原 ${n} 張照片的調整` + (j.prefs && j.prefs['rawedit:presets'] ? '、我的預設集' : '') + '和偏好設定？' + (j.previews && Object.keys(j.previews).length ? `\n備份裡有 ${Object.keys(j.previews).length} 張預覽小圖，這台裝置上沒有原檔的照片會先顯示小圖。` : '') + '\n同一張照片在這台裝置上的調整會被備份裡的取代，其他照片不受影響。完成後會重新載入頁面。')) return;
   for (const k of ks) KV.set(k, j.kv[k]);
+  if (LIB.db) for (const [k, v] of Object.entries(j.previews || {})) { // previews of photos this device has no original of show up as stand-ins after the reload
+    try { const { jpg, ...base } = v; if (!jpg || !base.name) continue; const b = await (await fetch('data:image/jpeg;base64,' + jpg)).blob(); await LIB.putPrev(k, b, base.thumb, base); } catch (e) { console.warn('preview', k, e); }
+  }
   try { for (const [k, v] of Object.entries(j.prefs || {})) if (k.startsWith('rawedit:') && k !== BACKUP_AT) localStorage.setItem(k, v); } catch { }
   if (KV.db) await new Promise(res => { const tx = KV.db.transaction('kv', 'readwrite'); tx.objectStore('kv').get('x'); tx.oncomplete = tx.onerror = tx.onabort = res; }); // the writes above are done when a later transaction is
   location.reload();
 }
 $('#mBackup').onclick = backupAll;
+$('#optKeep').checked = LIB.on; $('#optKeep').disabled = !LIB.db; $('#optKeep').onchange = e => {
+  LIB.on = e.target.checked; try { localStorage.setItem('rawedit:keep', LIB.on ? '1' : '0'); } catch { }
+  if (LIB.on) { LIB.full = false; for (const im of images) { LIB.keep(im); } const im = CUR(); if (im) schedulePrev(im); toast('開過的照片會留在 App 裡，下次打開直接看到'); }
+  else toast('之後開的照片不再留在 App 裡；已經留下的要按「清除全部原檔」才會刪掉', 6000);
+};
+$('#mLibForget').onclick = forgetCurrent;
+$('#mLibClear').onclick = async () => {
+  const { n, bytes } = LIB.stats(); if (!LIB.db || !n) { toast('App 裡沒有留著的原檔'); return; }
+  if (!confirm(`刪掉留在 App 裡的 ${n} 張原檔（約 ${Math.round(bytes / 1048576)} MB）？\n調整設定和預覽小圖會留著；你原本的檔案不會動。之後要繼續修，需要重新開啟原檔。完成後會重新載入頁面。`)) return;
+  try { await LIB.dropFiles(); } catch (e) { toast('清除失敗：' + (e.message || e)); return; }
+  location.reload();
+};
+libInfo();
 $('#mRestore').onclick = () => { const inp = el('input', { type: 'file', accept: '.json,application/json' }); inp.onchange = () => inp.files[0] && restoreBackup(inp.files[0]); inp.click(); };
 // 「開啟資料夾」 (browsers with the File System Access API: desktop Chrome and Edge): the photos of a folder, each with its
 // same-name .json applied, and every later change written back to that .json by itself
@@ -6761,7 +6902,7 @@ $('#expGo').onclick = async () => {
   if (state.busy) { state.cancelExport = true; $('#expGo').disabled = true; $('#expGo').textContent = '正在取消…'; return; }
   state.busy = true; state.cancelExport = false; $('#expGo').textContent = '取消匯出'; $('#expGo').classList.remove('primary'); $('#expCancel').style.display = 'none';
   const sizeSel = $('#expSize').value, quality = clamp(+$('#expQ').value || 92, 50, 100), demosaic = $('#expDemosaic').value, wantExif = $('#expExif').checked, format = $('#expFmt').value;
-  const list = $('#expScope').value === 'all' ? images.slice() : [CUR()];
+  const list = $('#expScope').value === 'all' ? images.filter(i => !i.file._preview || images.every(j => j.file._preview)) : [CUR()]; // 'all' leaves out the small stand-ins of missing originals
   const results = []; let keptMB = 0;
   const shareBatch = list.length > 1 && IS_TOUCH && !!navigator.canShare && format === 'jpeg';
   try {
@@ -6808,8 +6949,8 @@ async function exportImage(im, o, prog) {
   // choose decode scale: half-size is a true box downsample, good when the target is at most half of the full output
   let src;
   if (target <= longEdge / 2 && state.previewData && state.previewData.imId === im.id) { src = state.previewData; }
-  else if (target <= longEdge / 2) { prog('解碼（半尺寸）…', 0.02); const r = await decodeFile(im.file, { half: true }, m => prog(m, 0.05)); src = { data: r.data, w: r.width, h: r.height, scale: r.scale || 2 }; noteCameraSettings(im, r.camSettings); }
-  else { prog('全解析度解碼，請稍候…', 0.02); const q = o.demosaic === 'auto' ? undefined : +o.demosaic; const r = await decodeFile(im.file, { half: false, quality: q }, m => prog(m, 0.05)); src = { data: r.data, w: r.width, h: r.height, scale: 1 }; noteCameraSettings(im, r.camSettings); }
+  else if (target <= longEdge / 2) { prog('解碼（半尺寸）…', 0.02); const r = await decodeFile(im.file, { half: true }, m => prog(m, 0.05)); src = { data: r.data, w: r.width, h: r.height, scale: r.scale || 2 }; if (im.meta) noteCameraSettings(im, r.camSettings); else await takeDecodeMeta(im, r); }
+  else { prog('全解析度解碼，請稍候…', 0.02); const q = o.demosaic === 'auto' ? undefined : +o.demosaic; const r = await decodeFile(im.file, { half: false, quality: q }, m => prog(m, 0.05)); src = { data: r.data, w: r.width, h: r.height, scale: 1 }; if (im.meta) noteCameraSettings(im, r.camSettings); else await takeDecodeMeta(im, r); } // a photo that came back from the App's store and was never looked at has no metadata yet
   if (state.cancelExport) return null;
   if (needsCamLook(im) && im.lookSrc === 'camera' && !im.lookFitted) { prog('比對相機 JPEG 的亮度、白平衡與膚色…', 0.06); await fitCameraSettingsLook(im, src); }
   if (needsCamLook(im) && im.look) { applyCameraLook(im, im.look); params = im.params; }
@@ -6851,6 +6992,7 @@ if (location.protocol.startsWith('http') && 'serviceWorker' in navigator) naviga
     $('#about').innerHTML = `RAW Editor — 單一 HTML 檔、純瀏覽器運作，不上傳任何資料。<br>解碼：LibRaw ${v}（LGPL 2.1 / CDDL 1.0），WebAssembly 建置來自 @colorhythm/libraw-wasm（MIT）。<br>調色：WebGL2，OkLab 色彩空間。匯出：內建串流 JPEG 編碼器（4:4:4）。<br>膠片模擬 LUT：改編自 RawTherapee Film Simulation Collection（Pat David、Pavlov Dmitry、Michael Ezra，CC BY-SA 4.0）、t3mujinpack（MIT）、FilmSim（CC0），詳見 FILM_LUTS.md。<br>鏡頭校正資料庫：lensfun（https://lensfun.github.io/，CC BY-SA 3.0）。<br>快捷鍵：Ctrl+Z 復原、Ctrl+Shift+Z 重做、空白鍵/\\ 比較原圖、← → 切換照片、0 符合視窗、滑桿連點兩下重設、Shift 拖曳微調。`;
   } catch (e) { $('#caps').textContent = '解碼器初始化失敗：' + e.message; console.error(e); }
 })();
+restoreLibrary();
 
 </script>
 </body>
