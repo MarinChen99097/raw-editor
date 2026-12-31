@@ -207,6 +207,13 @@ button:focus-visible, [role="slider"]:focus-visible, select:focus-visible, input
 .hint { font: 400 12px/17px var(--font-sans); color: var(--ink-muted); margin: var(--space-8) 0; }
 .kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: var(--radius-xs); font: 500 11px/16px var(--font-mono); color: var(--ink-muted); }
 .maskedit { border-top: 1px solid var(--line); margin-top: var(--space-8); padding-top: 2px; }
+.lensrow { display: flex; gap: var(--space-8); font-size: 12px; line-height: 1.5; margin-top: 2px; color: var(--text-dim, inherit); }
+.lensrow b { flex: none; min-width: 2.6em; font-weight: 600; }
+.lensrow span::before { content: "— "; opacity: .6; }
+.lensrow.ok span::before { content: "✓ "; color: var(--accent); opacity: 1; }
+.lookinfo { margin: var(--space-6) 0; font-size: 12px; }
+.lookinfo summary { cursor: pointer; padding: var(--space-6) 0; }
+.lookinfo ul { margin: var(--space-6) 0; padding-left: 1.3em; line-height: 1.6; }
 .lensinfo { background: var(--surface-raised); border: 1px solid var(--line); border-radius: var(--radius-md); padding: var(--space-6) var(--space-12); margin: var(--space-6) 0; }
 .histlist { display: flex; flex-direction: column; gap: var(--space-2); margin: var(--space-4) 0 var(--space-8); max-height: 260px; overflow: auto; }
 .histlist button { justify-content: space-between; text-align: left; min-height: 36px; font-weight: 400; font-size: 13px; background: transparent; border-color: transparent; }

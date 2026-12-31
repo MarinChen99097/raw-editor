@@ -46,13 +46,26 @@ class Decoder {
 let decoder = new Decoder();
 async function decodeFile(file, opts, onProgress) {
   if (file._isImage === undefined) file._isImage = await isBrowserImage(file, RAW_EXT);
+  if (file._emb) return decodeEmbedded(file, opts, onProgress);
   if (file._isImage) return decodeBrowserImage(file, opts, onProgress);
   // fresh worker per decode so the wasm heap is released afterwards (important on phones)
-  const d = new Decoder(); await d.init();
+  const d = new Decoder(); let err;
   try {
-    const buf = await file.arrayBuffer();
+    await d.init(); const buf = await file.arrayBuffer();
     return await d.call('decode', { buffer: buf, name: file.name, opts }, [buf], onProgress);
-  } finally { d.terminate(); }
+  } catch (e) { err = e; } finally { d.terminate(); }
+  // The RAW data cannot be decoded (a camera newer than this LibRaw, a compression it lacks, not enough memory on a phone):
+  // the JPEG the camera stored in the same file still opens. From here on the file is handled as a JPEG (file._isImage).
+  let emb = null; try { emb = await embeddedJpeg(file); } catch (e) { console.warn('embedded JPEG', e); }
+  if (!emb) throw err;
+  console.warn('RAW decode failed, using the embedded JPEG', err);
+  file._emb = emb; file._embWhy = friendlyError(err); file._isImage = true;
+  return decodeEmbedded(file, opts, onProgress);
+}
+async function decodeEmbedded(file, opts, onProgress) {
+  const jf = new File([file._emb.blob], file.name, { type: 'image/jpeg', lastModified: file.lastModified });
+  const [r, m] = await Promise.all([decodeBrowserImage(jf, Object.assign({}, opts, { orient: file._emb.orient }), onProgress), readExifMeta(file)]);
+  Object.assign(r.meta, m, { format: '相機 JPEG' }); r.fallback = true; return r;
 }
 
 function friendlyError(e) {
@@ -221,9 +234,15 @@ function spline(xs, ys, x) {
 }
 // Build the 32-knot table used by the shader. md = embedded metadata from the worker (or null), L = params.lens.
 // Distortion/CA splines map a destination radius r (half-diagonal = 1) to the source/dest ratio, as in darktable (embedded metadata v2).
-function buildLensTable(md, L, W, H) {
+// jl = the distortion measured against the camera's JPEG (fitLensFromJpeg), used when the profile has none.
+function buildLensTable(md, L, W, H, jl) {
   const fd = (L.dist ?? 100) / 100, fv = (L.vig ?? 100) / 100, useCA = L.ca !== false;
-  let kd = null, cor = null, kv = null, vv = null;
+  let kd = null, cor = null, kv = null, vv = null, jk = null, jv = null;
+  if (L.auto && L.jpeg !== false && jlOK(jl) && !lensHas(md).dist) {
+    // measured: corrected radius = r (1 + k1 r^2 + k2 r^4) for a source radius r; the table wants source / corrected per corrected radius
+    jk = []; jv = [];
+    for (let i = 0; i < 24; i++) { const rd = i / 23 * 1.25; let rs = rd; for (let it = 0; it < 12; it++) { const r2 = rs * rs; rs = rd / (1 + (jl.k1 + jl.k2 * r2) * r2); } jk.push(rd); jv.push(rd > 0 ? 1 + fd * (rs / rd - 1) : 1); }
+  }
   if (L.auto && md) {
     if (md.type === 'sony') {
       const nc = md.dist.length; kd = []; cor = [[], [], []]; kv = []; vv = [];
@@ -260,8 +279,8 @@ function buildLensTable(md, L, W, H) {
   }
   const k = (L.manDist || 0) / 100 * 0.12, mv = (L.manVig || 0) / 100;
   const caR = 1 + (L.caR || 0) / 100 * 0.003, caB = 1 + (L.caB || 0) / 100 * 0.003;
-  const f = (c, r) => (kd ? spline(kd, cor[c], r) : 1) * (1 - k * r * r) * (c === 0 ? caR : c === 2 ? caB : 1);
-  const on = !!(kd || kv || k || mv || L.caR || L.caB);
+  const f = (c, r) => (kd ? spline(kd, cor[c], r) : 1) * (jk ? spline(jk, jv, r) : 1) * (1 - k * r * r) * (c === 0 ? caR : c === 2 ? caB : 1);
+  const on = !!(kd || kv || jk || k || mv || L.caR || L.caB);
   // autoscale so no empty corners appear (max ratio between the short-edge midpoint and the corner)
   const hw = W / 2, hh = H / 2, srr = Math.min(hw, hh) / Math.hypot(hw, hh);
   let s = 0; for (let i = 0; i < 200; i++) { const x = srr + (1 - srr) * i / 199; for (let c = 0; c < 3; c++) s = Math.max(s, f(c, x)); }
@@ -272,10 +291,195 @@ function buildLensTable(md, L, W, H) {
   return { on, table: T, scale: s };
 }
 function lensFor(im, L) {
-  const W = im.fullW || 1, H = im.fullH || 1; const key = JSON.stringify(L) + W + 'x' + H + (im.lensMD ? im.lensMD.type : '-');
-  if (im._lensKey !== key) { im._lensKey = key; im._lens = buildLensTable(im.lensMD, L, W, H); }
+  const W = im.fullW || 1, H = im.fullH || 1; const key = JSON.stringify(L) + W + 'x' + H + (im.lensMD ? im.lensMD.type : '-') + (jlOK(im.lensJ) ? im.lensJ.k1 + ',' + im.lensJ.k2 : '');
+  if (im._lensKey !== key) { im._lensKey = key; im._lens = buildLensTable(im.lensMD, L, W, H, im.lensJ); }
   return im._lens;
 }
+// which corrections a profile really holds: lensfun has lenses without vignetting or lateral colour data, a DNG may carry one warp
+// for all channels or no gain map
+function lensHas(md) {
+  if (!md) return { dist: false, ca: false, vig: false };
+  if (md.type === 'lensfun') return { dist: !!md.dist, ca: !!md.tca, vig: !!md.vig };
+  if (md.type === 'dng') return { dist: !!md.warp, ca: !!md.warp && md.warp.length === 3, vig: !!md.vig };
+  return { dist: true, ca: true, vig: true };
+}
+
+// ---------- lens distortion measured against the camera's own JPEG ----------
+// The JPEG a camera stores in the RAW file has its distortion correction applied; the sensor data has not. Where no profile
+// gives the distortion (no embedded one, the lens is missing from lensfun or listed there without it), it is measured: our
+// rendering without lens correction against that JPEG, block by block, from coarse to fine. The JPEG position q of a point p of
+// our frame (both about the centre, half-diagonal = 1) is modelled as q = p (a + b r^2 + c r^4) + t, with a separate a per axis
+// (the JPEG is a slightly different crop of the sensor); k1 = b / a and k2 = c / a are what the lens table then applies, so the
+// result follows what the camera did, also when its auto distortion control was off (then nothing is found, as in the JPEG).
+// Kept per photo (rawedit:jlens1:), since it changes with the focal length and the focus distance.
+const JL_KEY = 'rawedit:jlens1:';
+const jlOK = j => !!j && j.k1 !== undefined;
+const wantsLensJ = im => !!im && !im.file._isImage && !!im.thumbBlobUrl && im.lensMD !== undefined && !lensHas(im.lensMD).dist;
+const jlOn = im => !!im && jlOK(im.lensJ) && wantsLensJ(im) && im.params.lens.auto && im.params.lens.jpeg !== false;
+// largest displacement over the frame, as a share of the radius: + barrel (the correction pushes the corners out), - pincushion
+function jlAmount(j) { let m = 0; for (let i = 1; i <= 20; i++) { const r2 = (i / 20) ** 2, d = (j.k1 + j.k2 * r2) * r2 * (i / 20); if (Math.abs(d) > Math.abs(m)) m = d; } return m; }
+const jlText = j => { const a = jlAmount(j); return (a > 0 ? '桶狀 ' : '枕狀 ') + (Math.abs(a) * 100).toFixed(1) + '%'; };
+function lumPlane(px, n) { const L = new Float32Array(n); for (let i = 0; i < n; i++) L[i] = 0.2126 * px[i * 4] + 0.7152 * px[i * 4 + 1] + 0.0722 * px[i * 4 + 2]; return L; }
+function halfPlane(L, w, h) {
+  const W = w >> 1, H = h >> 1, o = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = 2 * y * w + 2 * x; o[y * W + x] = (L[i] + L[i + 1] + L[i + w] + L[i + w + 1]) / 4; }
+  return { L: o, w: W, h: H };
+}
+// the JPEG plane resampled into our frame by T = { ax, ay, b, c, tx, ty }
+function jlWarp(J, w, h, T) {
+  const o = new Float32Array(w * h), hd = Math.hypot(w, h) / 2, cx = w / 2, cy = h / 2;
+  for (let y = 0; y < h; y++) {
+    const Y = (y + 0.5 - cy) / hd;
+    for (let x = 0; x < w; x++) {
+      const X = (x + 0.5 - cx) / hd, r2 = X * X + Y * Y, g = (T.b + T.c * r2) * r2;
+      const u = Math.min(w - 1.001, Math.max(0, (X * (T.ax + g) + T.tx) * hd + cx - 0.5)), v = Math.min(h - 1.001, Math.max(0, (Y * (T.ay + g) + T.ty) * hd + cy - 0.5));
+      const x0 = u | 0, y0 = v | 0, fx = u - x0, fy = v - y0, i = y0 * w + x0;
+      o[y * w + x] = (J[i] * (1 - fx) + J[i + 1] * fx) * (1 - fy) + (J[i + w] * (1 - fx) + J[i + w + 1] * fx) * fy;
+    }
+  }
+  return o;
+}
+// Where each textured block of A sits in Jw: the shift within +-R px with the highest normalised cross-correlation, refined
+// below a pixel. n is the block's structure tensor over its largest eigenvalue: a block holding one straight edge fixes the
+// shift only across that edge, and counts only that way in the fit.
+function jlMatch(A, Jw, w, h, B, R, step) {
+  const out = [], n = B * B, D = 2 * R + 1, C = new Float32Array(D * D);
+  const sub = (m, c, p) => { const d = m - 2 * c + p; return d < -1e-6 ? clamp(0.5 * (m - p) / d, -0.5, 0.5) : 0; };
+  for (let by = R + 1; by + B + R + 1 <= h; by += step) for (let bx = R + 1; bx + B + R + 1 <= w; bx += step) {
+    let sa = 0, saa = 0, sxx = 0, sxy = 0, syy = 0;
+    for (let y = 0; y < B; y++) { let i = (by + y) * w + bx; for (let x = 0; x < B; x++, i++) { const a = A[i], gx = A[i + 1] - A[i - 1], gy = A[i + w] - A[i - w]; sa += a; saa += a * a; sxx += gx * gx; sxy += gx * gy; syy += gy * gy; } }
+    const va = saa - sa * sa / n; if ((sxx + syy) / n < 8 || va / n < 4) continue; // flat: sky, blur
+    let best = -2, bi = 0;
+    for (let v = -R; v <= R; v++) for (let u = -R; u <= R; u++) {
+      let sj = 0, sjj = 0, saj = 0;
+      for (let y = 0; y < B; y++) { let i = (by + y) * w + bx, k = (by + y + v) * w + bx + u; for (let x = 0; x < B; x++, i++, k++) { const j = Jw[k]; sj += j; sjj += j * j; saj += A[i] * j; } }
+      const vj = sjj - sj * sj / n, c = vj > 1e-3 ? (saj - sa * sj / n) / Math.sqrt(va * vj) : -1, ci = (v + R) * D + u + R; C[ci] = c; if (c > best) { best = c; bi = ci; }
+    }
+    const pu = bi % D, pv = (bi / D) | 0; if (best < 0.55 || pu === 0 || pv === 0 || pu === D - 1 || pv === D - 1) continue;
+    const lm = (sxx + syy) / 2 + Math.hypot((sxx - syy) / 2, sxy);
+    out.push({ x: bx + B / 2 - w / 2, y: by + B / 2 - h / 2, du: pu - R + sub(C[bi - 1], best, C[bi + 1]), dv: pv - R + sub(C[bi - D], best, C[bi + D]), c: best, n: [sxx / lm, sxy / lm, syy / lm] });
+  }
+  return out;
+}
+function invSmall(A) { // Gauss-Jordan; null when singular
+  const n = A.length, M = A.map((r, i) => { const o = new Float64Array(2 * n); o.set(r); o[n + i] = 1; return o; });
+  for (let c = 0; c < n; c++) {
+    let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (!(Math.abs(M[p][c]) > 1e-14)) return null; [M[c], M[p]] = [M[p], M[c]];
+    const d = M[c][c]; for (let k = 0; k < 2 * n; k++) M[c][k] /= d;
+    for (let r = 0; r < n; r++) if (r !== c) { const f = M[r][c]; if (f) for (let k = 0; k < 2 * n; k++) M[r][k] -= f * M[c][k]; }
+  }
+  return M.map(r => Array.from(r.subarray(n)));
+}
+const JL_P = ['ax', 'ay', 'b', 'c', 'tx', 'ty'];
+// Weighted least squares of the free parameters (indices into JL_P) from the matches M made under T0; blocks the model cannot
+// explain (moving things, repeating patterns) are dropped and it is solved again. Residuals in px of this level.
+function jlSolve(M, T0, hd, free) {
+  const nf = free.length, T = Object.assign({}, T0);
+  const pts = M.map(m => {
+    const X = m.x / hd, Y = m.y / hd, Xm = (m.x + m.du) / hd, Ym = (m.y + m.dv) / hd, r2m = Xm * Xm + Ym * Ym, g = (T0.b + T0.c * r2m) * r2m;
+    return { X, Y, r2: X * X + Y * Y, qx: Xm * (T0.ax + g) + T0.tx, qy: Ym * (T0.ay + g) + T0.ty, n: m.n, w: clamp((m.c - 0.5) / 0.3, 0.05, 1), e: 0 };
+  });
+  let used = 0, rms = 0, cov = null, sig2 = 0;
+  for (let it = 0; it < 4; it++) {
+    const N = Array.from({ length: nf }, () => new Float64Array(nf)), rhs = new Float64Array(nf); used = 0;
+    for (const p of pts) {
+      if (!p.w) continue; used++;
+      const fx = [p.X, 0, p.X * p.r2, p.X * p.r2 * p.r2, 1, 0], fy = [0, p.Y, p.Y * p.r2, p.Y * p.r2 * p.r2, 0, 1]; let qx = p.qx, qy = p.qy;
+      for (let k = 0; k < 6; k++) if (!free.includes(k)) { qx -= fx[k] * T0[JL_P[k]]; qy -= fy[k] * T0[JL_P[k]]; } // fixed ones keep their value
+      const [a, b, d] = p.n;
+      for (let i = 0; i < nf; i++) {
+        const xi = fx[free[i]], yi = fy[free[i]], wx = p.w * (a * xi + b * yi), wy = p.w * (b * xi + d * yi);
+        rhs[i] += wx * qx + wy * qy; for (let j = 0; j < nf; j++) N[i][j] += wx * fx[free[j]] + wy * fy[free[j]];
+      }
+    }
+    if (used < nf + 6) return null;
+    cov = invSmall(N); if (!cov) return null;
+    free.forEach((k, i) => { let v = 0; for (let j = 0; j < nf; j++) v += cov[i][j] * rhs[j]; T[JL_P[k]] = v; });
+    const res = []; let se = 0, sw = 0, m = 0;
+    for (const p of pts) {
+      const g = (T.b + T.c * p.r2) * p.r2, ex = (p.qx - p.X * (T.ax + g) - T.tx) * hd, ey = (p.qy - p.Y * (T.ay + g) - T.ty) * hd, [a, b, d] = p.n;
+      p.e = Math.sqrt(Math.max(0, a * ex * ex + 2 * b * ex * ey + d * ey * ey)); if (p.w) { res.push(p.e); se += p.w * p.e * p.e; sw += p.w; m += a + d; }
+    }
+    rms = Math.sqrt(se / Math.max(sw, 1e-9)); sig2 = se / (hd * hd) / Math.max(1, m - nf);
+    if (it === 3) break;
+    res.sort((x, y) => x - y); const thr = Math.max(0.3, 2.5 * res[res.length >> 1]); let dropped = 0;
+    for (const p of pts) if (p.w && p.e > thr) { p.w = 0; dropped++; }
+    if (!dropped) break;
+  }
+  const ib = free.indexOf(2), ic = free.indexOf(3); let vd = 0; // variance of b + c: the displacement at the corner
+  if (ib >= 0) vd += cov[ib][ib]; if (ic >= 0) vd += cov[ic][ic]; if (ib >= 0 && ic >= 0) vd += 2 * cov[ib][ic];
+  return { T, rms, n: used, sd: Math.sqrt(Math.max(0, vd * sig2)), outer: pts.filter(p => p.w && p.r2 > 0.42).length };
+}
+// A, J: luminance planes of our rendering and of the JPEG, both w x h. Coarse levels find the crop (scale and shift), finer
+// ones the radial terms. Returns the last fit of the finest level, or null when a level has too few usable blocks.
+function jlEstimate(A, J, w, h) {
+  const lv = [{ A, J, w, h }];
+  while (lv[0].w > 180 && lv[0].h > 180) { const t = lv[0], a = halfPlane(t.A, t.w, t.h), j = halfPlane(t.J, t.w, t.h); lv.unshift({ A: a.L, J: j.L, w: a.w, h: a.h }); }
+  let T = { ax: 1, ay: 1, b: 0, c: 0, tx: 0, ty: 0 }, last = null;
+  for (let i = 0; i < lv.length; i++) {
+    const L = lv[i], top = i === lv.length - 1, hd = Math.hypot(L.w, L.h) / 2, big = Math.max(L.w, L.h);
+    const B = big >= 900 ? 32 : big >= 400 ? 24 : 16, free = big >= 400 ? [0, 1, 2, 3, 4, 5] : i ? [0, 1, 2, 4, 5] : [0, 1, 4, 5];
+    for (let pass = 0; pass < (top ? 2 : 1); pass++) {
+      const f = jlSolve(jlMatch(L.A, jlWarp(L.J, L.w, L.h, T), L.w, L.h, B, i ? (pass ? 2 : 3) : 6, big >= 400 ? B : B >> 1), T, hd, free);
+      if (!f) return null; T = f.T; last = f;
+    }
+  }
+  return last;
+}
+// Measure im against its embedded JPEG. src: a decoded source that is not on screen (batch export), as in fitCameraLook.
+// Returns { k1, k2, rms, n, sd }, { none: why } when there is nothing to apply or it cannot be measured, null when abandoned.
+async function fitLensFromJpeg(im, src, isStale = () => false) {
+  let bm = null, r;
+  const swap = !!src, FW = swap ? src.w * src.scale : im.fullW, FH = swap ? src.h * src.scale : im.fullH, imx = swap ? Object.assign({}, im, { fullW: FW, fullH: FH }) : im;
+  const base = clone(defaultsFor(im)); base.lens = Object.assign({}, base.lens, { auto: false }); // nothing corrected: the measurement is the whole distortion
+  const G = geometry(base.geo, FW, FH), top = Math.round(1024 * G.outW / Math.max(G.outW, G.outH));
+  try {
+    const blob = await (await fetch(im.thumbBlobUrl)).blob(), sp = jpegSpan(new Uint8Array(await blob.arrayBuffer()), 0);
+    if (isStale()) return null;
+    if (sp && Math.max(sp.w, sp.h) < 900) return { none: 'small' }; // a small preview cannot place a block to a fraction of a pixel of the photo
+    const long = Math.max(top, Math.round(top * G.outH / G.outW));
+    bm = await createImageBitmap(blob, { resizeWidth: sp && sp.w < sp.h ? Math.round(long * sp.w / sp.h) : long, resizeQuality: 'high' });
+    if (isStale() || glDown()) return null;
+    const swapAR = (bm.width > bm.height) !== (G.outW > G.outH), arJ = swapAR ? bm.height / bm.width : bm.width / bm.height;
+    if (Math.abs(arJ / (G.outW / G.outH) - 1) > 0.04) return { none: 'aspect' }; // another aspect ratio: not the same framing
+    const curve0 = renderer.curveLut;
+    try {
+      if (swap) { const sm = smallSource(src, 1024); renderer.setSource(sm.data, sm.w, sm.h, sm.scale, FW, FH); }
+      renderer.setCurveLUT(curveLUTFor(base)); const U = uniformsFromParams(base, imx, {}); U.showMask = -1; U.clipWarn = 0;
+      r = renderer.readSmall(U, G, top, 'jl');
+    } finally {
+      if (curve0) renderer.setCurveLUT(curve0); renderer._del(renderer.jl); renderer.jl = null;
+      if (swap && state.previewData && CUR()) { const pd = state.previewData; renderer.setSource(pd.data, pd.w, pd.h, pd.scale, CUR().fullW, CUR().fullH); refreshSpotSource(CUR(), true); }
+    }
+    const w = r.w, h = r.h, A = lumPlane(r.px, w * h);
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h; const g = cv.getContext('2d', { willReadFrequently: true });
+    const plane = rot => { g.setTransform(1, 0, 0, 1, 0, 0); g.translate(w / 2, h / 2); g.rotate(rot * Math.PI / 180); const sw = rot % 180 ? h : w, sh = rot % 180 ? w : h; g.drawImage(bm, -sw / 2, -sh / 2, sw, sh); return lumPlane(g.getImageData(0, 0, w, h).data, w * h); };
+    // the JPEG may be stored unrotated: the turn whose coarse brightness follows ours
+    const tiny = L => { let t = { L, w, h }; while (t.w > 96) t = halfPlane(t.L, t.w, t.h); return t.L; }, a0 = tiny(A);
+    const corr = b => { let sa = 0, sb = 0; const n = a0.length; for (let i = 0; i < n; i++) { sa += a0[i]; sb += b[i]; } sa /= n; sb /= n; let c = 0, va = 0, vb = 0; for (let i = 0; i < n; i++) { const x = a0[i] - sa, y = b[i] - sb; c += x * y; va += x * x; vb += y * y; } return c / Math.sqrt(va * vb || 1e-12); };
+    let J = null, bc = -2; for (const rot of swapAR ? [90, 270] : [0, 180]) { const p = plane(rot), c = corr(tiny(p)); if (c > bc) { bc = c; J = p; } }
+    cv.width = cv.height = 0;
+    await new Promise(res => setTimeout(res, 0)); if (isStale()) return null;
+    const t0 = performance.now(), f = jlEstimate(A, J, w, h); fitLensFromJpeg.last = f ? { T: f.T, rms: +f.rms.toFixed(3), n: f.n, sd: +f.sd.toFixed(5), outer: f.outer, ms: Math.round(performance.now() - t0), w, h, corr: +bc.toFixed(3) } : { ms: Math.round(performance.now() - t0), corr: +bc.toFixed(3) };
+    if (!f || f.n < 40 || f.outer < 8 || f.rms > 0.6 || f.sd > 0.0015) return { none: 'weak' };
+    const a = (f.T.ax + f.T.ay) / 2, out = { k1: +(f.T.b / a).toFixed(5), k2: +(f.T.c / a).toFixed(5), rms: +f.rms.toFixed(2), n: f.n };
+    return Math.abs(jlAmount(out)) < 0.001 ? { none: 'zero' } : out; // under 0.1 % of the radius: the JPEG is not corrected (or the lens needs none)
+  } catch (e) { console.warn('lens from JPEG', e); return { none: 'weak', tmp: true }; } // an error, not a measurement: not stored (ensureLensJ)
+  finally { if (bm) bm.close(); }
+}
+// im.lensJ: undefined until measured or read back from storage. One measurement at a time per photo.
+function ensureLensJ(im, src, isStale) {
+  if (im.lensJ !== undefined || !wantsLensJ(im)) return Promise.resolve();
+  if (im._jlP) return im._jlP;
+  let st = null; try { st = JSON.parse(KV.get(JL_KEY + im.key) || 'null'); } catch { }
+  if (st) { im.lensJ = st; im._lensKey = null; return Promise.resolve(); }
+  return im._jlP = (async () => {
+    try { const v = await fitLensFromJpeg(im, src, isStale); if (!v) return; im.lensJ = v; im._lensKey = null; if (!v.tmp) try { KV.set(JL_KEY + im.key, JSON.stringify(v)); } catch { } }
+    finally { im._jlP = null; }
+  })();
+}
+
 // ---------- lensfun: lens corrections for files without embedded ones (Nikon, Canon, Pentax...), as darktable / RawTherapee ----------
 // src/lensfun.js (tools/make_lensfun.py, data CC BY-SA 3.0) is inflated on first use. The lens is found by the EXIF lens name:
 // same focal range and maximum aperture, then the most shared words (an FTZ-adapted F lens on a Z body is found the same
@@ -406,6 +610,14 @@ function refreshProfileUI() {
   const im = CUR(); if (!profileUI.chips) return; const cur = im ? (im.params.profile || 'color') : 'color';
   if (profileUI.lut) { const id = im ? im.params.lutRef || '' : '', t = lutLabel(id), r = profileUI.lut; r.querySelector('.lbl').textContent = t; r.setAttribute('aria-label', t); r.style.display = im && im.file._isImage && !id ? 'none' : ''; } // a JPEG has no camera LUT
   [...profileUI.chips.children].forEach(b => b.classList.toggle('on', b.dataset.p === cur));
+  if (profileUI.look) { // what the camera look set: stays readable after the toast is gone
+    const b = profileUI.look, ls = im && im.look && camLookOn && !im.file._isImage ? lookLines(im) : []; b.style.display = ls.length ? '' : 'none'; b.innerHTML = '';
+    if (ls.length) {
+      const q = im.lookInfo, note = q && im.lookSrc !== 'camera' ? (q.aligned ? '' : '這張和 JPEG 對不齊，只比對了整體的亮度與顏色。') + (q.cut ? '比對時間不夠，提前結束。' : '') : '';
+      b.append(el('summary', {}, `相機還原了什麼（${ls.length} 項）`), el('div', { class: 'hint' }, '來源：' + lookSource(im) + '。'), el('ul', {}, ...ls.map(t => el('li', {}, t))),
+        el('div', { class: 'hint' }, note + '這是這張照片的起點：「重設」會回到這裡，把上面這些滑桿歸零就是原始 RAW。'));
+    }
+  }
 }
 // Auto tone (LightCraft's recipe, fitted to Lightroom on raw files): exposure from the mean log luminance of the white-balanced
 // source, plus a fixed recovery recipe, converted to this editor's slider scale.
@@ -846,6 +1058,26 @@ async function fitCameraLook(im, src, isStale = () => false, opts = {}) {
   }
 }
 const takeLut = (im, v) => { if (v && v._lut) im.camLut = v._lut; return v; };
+// What the camera look set for this photo, in words: the list under 「相機色調」 and the toast after it was applied
+function lookLines(im) {
+  const v = im.look; if (!v) return [];
+  const cam = im.lookSrc === 'camera', d = defaultsFor(im), out = [], nz = k => v[k] !== undefined && Math.round(v[k] * 100) !== Math.round((d[k] || 0) * 100);
+  const grp = (title, keys) => { const a = keys.filter(([k]) => nz(k)).map(([k, n]) => n + ' ' + fmt.int(v[k])); if (a.length) out.push(title + '：' + a.join('、')); };
+  if (nz('exposure')) out.push('曝光 ' + fmt.ev(v.exposure) + ' EV（未調整的 RAW 比相機的 JPEG 暗，補到一樣亮）');
+  grp('明暗', [['contrast', '對比'], ['highlights', '亮部'], ['shadows', '暗部'], ['whites', '白色'], ['blacks', '黑色']]);
+  grp('白平衡', [['temp', '色溫'], ['tint', '色調']]);
+  grp('濃度', [['vibrance', '鮮豔度'], ['saturation', '飽和度']]);
+  grp('質感', [['clarity', '清晰度'], ['texture', '紋理'], ['dehaze', '去朦朧']]);
+  if (nz('dlighting')) out.push('局部提亮（D-Lighting）' + Math.round(v.dlighting) + (cam ? '（相機的 Active D-Lighting）' : ''));
+  if (v.hsl) { const bands = HSL_NAMES.filter((_, i) => v.hsl.h[i] || v.hsl.s[i] || v.hsl.l[i]); if (bands.length) out.push('HSL：' + bands.join('、') + (im.lookInfo && im.lookInfo.skin ? '（紅、橙是把膚色對到相機的顏色）' : cam ? '（相機的風格設定）' : '')); }
+  if (v.grade && ['s', 'm', 'h', 'g'].some(z => v.grade[z] && (v.grade[z].s || v.grade[z].l))) out.push('色調分級（相機的風格設定）');
+  if (nz('sharpen')) out.push('銳利化 ' + Math.round(v.sharpen) + (cam ? '（相機的銳利度設定）' : ''));
+  if (v.lens && v.lens.manVig) out.push('暗角 ' + fmt.int(v.lens.manVig) + '（比對 JPEG 四角的亮度）');
+  if ((v.camColor || 0) > 0) out.push('相機色彩 ' + Math.round(v.camColor) + '%（每種顏色各自對到 JPEG）');
+  if (jlOn(im)) out.push('鏡頭扭曲：' + jlText(im.lensJ) + '（依相機 JPEG 校正）');
+  return out;
+}
+const lookSource = im => im.lookSrc === 'camera' ? `相機寫入的設定（${camSettingsName(im)}），亮度與白平衡再對到相機 JPEG` : '比對檔案裡的相機 JPEG';
 function saveLook(im) { try { KV.set('rawedit:look:' + im.key, JSON.stringify(im.look)); } catch { } }
 function loadLook(key) { try { const s = KV.get('rawedit:look:' + key); return s ? JSON.parse(s) : null; } catch { return null; } }
 // the photo's starting point: defaults plus the fitted camera look. Every 「重設」 (photo, section) returns here, like
@@ -1225,8 +1457,9 @@ async function styleToAll(ref) {
 }
 function camLookToast(im) {
   if (camLookToast.shown) return; camLookToast.shown = true;
-  const msg = im.lookSrc === 'camera' ? `已套用相機寫入的設定（${camSettingsName(im)}）；這些滑桿歸零就是原始 RAW` : '已從相機 JPEG 的色調開始；這些滑桿歸零就是原始 RAW';
-  toast(msg, 6000, { kind: 'ok', action: { label: '改用原始', fn: () => { if (CUR() !== im) return; clearCameraLook(im.params, im); im.presetId = null; refreshAll(); commit(); } } });
+  const ls = lookLines(im).map(t => t.replace(/（[^）]*）$/, '')), brief = ls.slice(0, 3).join('；') + (ls.length > 3 ? ` 等 ${ls.length} 項` : '');
+  const msg = (im.lookSrc === 'camera' ? `已套用相機寫入的設定（${camSettingsName(im)}）` : '已從相機 JPEG 的色調開始') + (brief ? '：' + brief + '。完整清單在「光線」最上面' : '；這些滑桿歸零就是原始 RAW');
+  toast(msg, 8000, { kind: 'ok', action: { label: '改用原始', fn: () => { if (CUR() !== im) return; clearCameraLook(im.params, im); im.presetId = null; refreshAll(); commit(); } } });
 }
 
 // ---------- uniforms ----------
@@ -1434,7 +1667,8 @@ function buildPanels() {
       const cam = el('button', { title: '讓顏色和亮度接近相機拍出來的 JPEG', onclick: () => cameraLookButton() }, '相機色調');
       const ref = el('button', { title: '選一張照片：同一張照片（裁切、轉正、修過都可以）就逐格對齊它的顏色；不同的照片就套用它的色調風格', onclick: () => referenceJpegButton() }, '參考照片');
       const lut = makeSlider('camColor', lutLabel(''), 0, 100, 1, v => Math.round(v) + '%'); profileUI.lut = lut;
-      sec.insertBefore(el('div', {}, hdr('一鍵調色'), el('div', { class: 'startrow' }, auto, cam, ref), lut, hdr('描述檔'), pr, makeSlider('profileAmt', '描述檔強度', 0, 200, 1, v => Math.round(v) + '%')), sec.children[0]);
+      profileUI.look = el('details', { class: 'lookinfo', style: 'display:none' });
+      sec.insertBefore(el('div', {}, hdr('一鍵調色'), el('div', { class: 'startrow' }, auto, cam, ref), profileUI.look, lut, hdr('描述檔'), pr, makeSlider('profileAmt', '描述檔強度', 0, 200, 1, v => Math.round(v) + '%')), sec.children[0]);
     }
     if (t.id === 'color') {
       const wbBar = el('div', { class: 'toolbar wbbar' }, el('span', { class: 'hint' }, '白平衡'),
@@ -1634,22 +1868,37 @@ function buildLensPanel(sec) {
   lensUI.info = el('div', { class: 'info lensinfo' }); sec.append(lensUI.info);
   lensUI.auto = el('button', { onclick: () => { const im = CUR(); if (!im) return; im.params.lens.auto = !im.params.lens.auto; refreshAll(); commit(); } }, '');
   lensUI.ca = el('button', { onclick: () => { const im = CUR(); if (!im) return; im.params.lens.ca = !(im.params.lens.ca !== false); refreshAll(); commit(); } }, '色差校正');
-  sec.append(el('div', { class: 'toolbar' }, lensUI.auto, lensUI.ca));
-  lensUI.autoBox = el('div', {}, makeSlider('lens.dist', '扭曲校正量', 0, 150, 1, v => Math.round(v) + '%'), makeSlider('lens.vig', '暗角校正量', 0, 150, 1, v => Math.round(v) + '%'));
-  sec.append(lensUI.autoBox);
+  lensUI.jpg = el('button', { title: '資料裡沒有扭曲校正時，量出相機 JPEG 做了多少校正，照著做', onclick: () => { const im = CUR(); if (!im) return; im.params.lens.jpeg = im.params.lens.jpeg === false; refreshAll(); commit(); } }, '');
+  sec.append(el('div', { class: 'toolbar' }, lensUI.auto, lensUI.ca, lensUI.jpg));
+  lensUI.sDist = makeSlider('lens.dist', '扭曲校正量', 0, 150, 1, v => Math.round(v) + '%'); lensUI.sVig = makeSlider('lens.vig', '暗角校正量', 0, 150, 1, v => Math.round(v) + '%');
+  sec.append(el('div', {}, lensUI.sDist, lensUI.sVig));
   sec.append(hdr('手動校正'));
   sec.append(makeSlider('lens.manDist', '扭曲（＋修正桶狀）', -100, 100, 1, fmt.int), makeSlider('lens.manVig', '暗角（＋提亮四角）', -100, 100, 1, fmt.int),
     makeSlider('lens.caR', '色差：紅／青', -100, 100, 1, fmt.int, 'linear-gradient(90deg,#3fd0d0,#888,#ff4d4d)'), makeSlider('lens.caB', '色差：藍／黃', -100, 100, 1, fmt.int, 'linear-gradient(90deg,#ffe04d,#888,#4d7cff)'),
     makeSlider('lens.defringe', '去紫邊', 0, 100, 1, fmt.pos, 'linear-gradient(90deg,#777,#a35cff)'));
-  sec.append(el('div', { class: 'hint' }, 'Sony、Fujifilm 與帶校正資料的 DNG 會自動讀取相機內嵌的鏡頭描述檔（扭曲、暗角、色差）；Nikon、Canon 等沒有內嵌資料的檔案，改從內建的 lensfun 鏡頭資料庫依鏡頭名稱與焦距找。都找不到時請用手動校正。放大到 100% 檢查邊緣色差最準。'));
+  sec.append(el('div', { class: 'hint' }, 'Sony、Fujifilm 與帶校正資料的 DNG 會自動讀取相機內嵌的鏡頭描述檔（扭曲、暗角、色差）；Nikon、Canon 等沒有內嵌資料的檔案，改從內建的 lensfun 鏡頭資料庫依鏡頭名稱與焦距找。資料庫裡有些鏡頭只有其中幾項，上面會列出這張實際用到哪些。沒有扭曲資料時，會量出檔案裡的相機 JPEG 做了多少校正，照著做（相機關掉自動變形控制的話就量不到）。其餘請用手動校正。放大到 100% 檢查邊緣色差最準。'));
 }
 function refreshLensUI() {
   if (!lensUI.info) return; const im = CUR(); const L = im ? im.params.lens : DEFAULTS.lens; const md = im && im.lensMD;
   const names = { sony: 'Sony 內嵌鏡頭描述檔', fuji: 'Fujifilm 內嵌鏡頭描述檔', dng: 'DNG 內嵌校正（OpcodeList）', lensfun: 'lensfun 鏡頭資料庫' };
-  lensUI.info.textContent = !im ? '尚未開啟照片。' : md ? `偵測到：${names[md.type]}${md.type === 'lensfun' ? '（' + md.name + '）' : im.meta && im.meta.lens ? '（' + im.meta.lens + '）' : ''}` : (im.lensMD === null ? '這個檔案沒有內嵌鏡頭校正資料，資料庫裡也找不到這支鏡頭，請使用下方手動校正。' : '讀取中…');
-  lensUI.auto.textContent = L.auto ? '自動校正：開' : '自動校正：關'; lensUI.auto.classList.toggle('on', !!L.auto); lensUI.auto.disabled = !md;
-  lensUI.ca.classList.toggle('on', L.ca !== false); lensUI.ca.disabled = !md || !L.auto;
-  lensUI.autoBox.style.opacity = md && L.auto ? '' : '.45'; lensUI.autoBox.style.pointerEvents = md && L.auto ? '' : 'none';
+  const has = lensHas(md), raw = !!im && !im.file._isImage, wj = wantsLensJ(im), j = im && im.lensJ, jOn = wj && L.jpeg !== false, jUse = jOn && jlOK(j), loaded = !!im && im.lensMD !== undefined;
+  const head = !im ? '尚未開啟照片。' : md ? `偵測到：${names[md.type]}${md.type === 'lensfun' ? '（' + md.name + '）' : im.meta && im.meta.lens ? '（' + im.meta.lens + '）' : ''}` : !loaded ? '讀取中…' : !raw ? '這不是 RAW 檔，沒有鏡頭校正資料；需要的話用下方手動校正。' : '這個檔案沒有內嵌鏡頭校正資料，資料庫裡也找不到這支鏡頭。';
+  lensUI.info.innerHTML = ''; lensUI.info.append(el('div', {}, head));
+  if (loaded && raw) { // the three corrections, each with where it comes from for this photo
+    const off = L.auto ? '' : '（自動校正已關）', row = (name, ok, t) => lensUI.info.append(el('div', { class: 'lensrow' + (ok ? ' ok' : '') }, el('b', {}, name), el('span', {}, t)));
+    const why = { zero: '相機 JPEG 沒有做扭曲校正（或這支鏡頭幾乎不變形）', weak: '和相機 JPEG 對不準，量不出來；可用手動扭曲', small: '檔案裡的相機 JPEG 太小，量不出來；可用手動扭曲', aspect: '相機 JPEG 的長寬比不同，量不出來；可用手動扭曲' };
+    row('扭曲', has.dist || jUse, has.dist ? '鏡頭資料' + off : !wj ? '沒有資料；可用手動扭曲' : !jOn ? '沒有資料（依相機 JPEG：關）' : j === undefined ? '資料裡沒有，正在比對相機 JPEG…' : jlOK(j) ? `資料裡沒有，改依相機 JPEG：${jlText(j)}${off}` : '資料裡沒有；' + (why[j.none] || why.weak));
+    row('色差', has.ca, has.ca ? '鏡頭資料' + (L.auto && L.ca === false ? '（色差校正已關）' : off) : '沒有資料；可用下方的色差滑桿與去紫邊');
+    const lv = im.look && im.look.lens && im.look.lens.manVig;
+    row('暗角', has.vig || !!(lv && L.manVig === lv), has.vig ? '鏡頭資料' + off : lv && L.manVig === lv ? `資料裡沒有，改依相機 JPEG 的四角亮度：手動暗角 ${fmt.int(lv)}` : '沒有資料；可用手動暗角');
+  }
+  const any = !!md || jUse, dim = (r, on) => { r.style.opacity = on ? '' : '.45'; r.style.pointerEvents = on ? '' : 'none'; };
+  lensUI.auto.textContent = L.auto ? '自動校正：開' : '自動校正：關'; lensUI.auto.classList.toggle('on', !!L.auto); lensUI.auto.disabled = !any;
+  lensUI.ca.classList.toggle('on', L.ca !== false && has.ca); lensUI.ca.disabled = !has.ca || !L.auto;
+  lensUI.jpg.style.display = wj ? '' : 'none'; lensUI.jpg.textContent = jOn ? '依相機 JPEG：開' : '依相機 JPEG：關'; lensUI.jpg.classList.toggle('on', jOn); lensUI.jpg.disabled = !L.auto;
+  dim(lensUI.sDist, L.auto && (has.dist || jUse)); dim(lensUI.sVig, L.auto && has.vig);
+  // switched on for a photo that has no measurement yet (edits from before this existed, a reset, pasted settings)
+  if (jOn && L.auto && j === undefined && !im._jlP && state.previewData && state.previewData.imId === im.id && !state.busy) ensureLensJ(im, null, () => CUR() !== im).then(() => { if (CUR() === im && im.lensJ !== undefined) { refreshAll(); requestRender(false); } });
 }
 
 
@@ -3127,7 +3376,8 @@ function loadEdits(key) {
     return s ? mergeParams(JSON.parse(s)) : null;
   } catch { return null; }
 }
-function mergeParams(p) { if (p && p.glow) p = Object.assign({}, p, { glow: migrateGlow(p.glow) }); const d = defaultParams(); const deep = (a, b) => { for (const k of Object.keys(b)) { if (b[k] && typeof b[k] === 'object' && !Array.isArray(b[k]) && a[k] && typeof a[k] === 'object') deep(a[k], b[k]); else a[k] = b[k]; } }; deep(d, p || {}); return d; }
+// settings saved before the camera-JPEG distortion existed (no lens.jpeg) keep it off: the picture's geometry stays as it was
+function mergeParams(p) { if (p && p.glow) p = Object.assign({}, p, { glow: migrateGlow(p.glow) }); const d = defaultParams(); if (p && !(p.lens && 'jpeg' in p.lens)) d.lens.jpeg = false; const deep = (a, b) => { for (const k of Object.keys(b)) { if (b[k] && typeof b[k] === 'object' && !Array.isArray(b[k]) && a[k] && typeof a[k] === 'object') deep(a[k], b[k]); else a[k] = b[k]; } }; deep(d, p || {}); return d; }
 
 // ---------- rendering ----------
 const view = $('#view'), overlay = $('#overlay');
@@ -3624,7 +3874,18 @@ async function forgetCurrent() {
   const i = cur; images.splice(i, 1); cur = -1; $('#modalMenu').classList.remove('on'); libInfo(); selectImage(Math.min(i, images.length - 1));
 }
 // metadata of a decode result: lens corrections (embedded in the file, else lensfun) and the settings the camera wrote
+// The RAW data could not be decoded and the camera JPEG in the file is shown instead: nothing of the RAW pipeline applies
+function tookFallback(im) {
+  if (im._fb) return; im._fb = true; im.look = null; im.lookSrc = null; im.lookFitted = false; im.camSettings = null; im.camLut = null; im.lensJ = undefined; im.focus = null;
+  if (!im.edited && im.hist.length === 1) { im.params = clone(IMG_DEFAULTS); im.hist = [JSON.stringify(im.params)]; im.hi = 0; }
+}
+function retryRaw(im) {
+  const f = im.file; delete f._emb; delete f._embWhy; f._isImage = false; im._fb = false; im.meta = null; im.lensMD = undefined;
+  if (!im.edited && im.hist.length === 1) { im.params = clone(DEFAULTS); im.hist = [JSON.stringify(im.params)]; im.hi = 0; im.look = loadLook(im.key); }
+  const i = images.indexOf(im); if (i >= 0) selectImage(i);
+}
 async function takeDecodeMeta(im, r) {
+  if (r.fallback) tookFallback(im);
   im.meta = r.meta; if (im.file._isImage) { im.lensMD = null; return; }
   im.focus = r.focus || null;
   noteCameraSettings(im, r.camSettings);
@@ -3642,7 +3903,7 @@ async function makeThumbNow(im) {
   try {
     const r = await decodeFile(im.file, { wantThumb: true, thumbOnly: true });
     await takeDecodeMeta(im, r);
-    if (r.thumbURL) { im.thumbUrl = r.thumbURL; if (!im.thumbBlobUrl) im.thumbBlobUrl = URL.createObjectURL(im.file); }
+    if (r.thumbURL) { im.thumbUrl = r.thumbURL; if (!im.thumbBlobUrl || r.fallback) im.thumbBlobUrl = URL.createObjectURL(im.file._emb ? im.file._emb.blob : im.file); }
     else if (r.thumb) { const blob = new Blob([r.thumb], { type: 'image/jpeg' }); im.thumbBlobUrl = URL.createObjectURL(blob); try { const bm = await createImageBitmap(blob, { resizeWidth: 240, resizeQuality: 'medium' }); const c = document.createElement('canvas'); c.width = bm.width; c.height = bm.height; c.getContext('2d').drawImage(bm, 0, 0); im.thumbUrl = c.toDataURL('image/jpeg', 0.7); bm.close(); } catch { im.thumbUrl = im.thumbBlobUrl; } }
     updateFilmstrip(); if (CUR() === im) showInfo();
   } catch (e) { console.warn('thumb', e); }
@@ -3675,6 +3936,8 @@ async function selectImage(i) {
     healUI.sig = null; healUI.sel = -1; refreshSpotSource(im, true);
     if (r.thumbURL && !im.thumbUrl) { im.thumbUrl = r.thumbURL; updateFilmstrip(); }
     if (r.thumb && !im.thumbBlobUrl) { im.thumbBlobUrl = URL.createObjectURL(new Blob([r.thumb], { type: 'image/jpeg' })); im.thumbUrl = im.thumbBlobUrl; updateFilmstrip(); }
+    // no distortion data for this lens: measure what the camera did to its JPEG (before the look fit, which then lines up better)
+    if (im.params.lens.auto && im.params.lens.jpeg !== false && im.lensJ === undefined && wantsLensJ(im)) { status('比對相機 JPEG 的鏡頭校正…'); await ensureLensJ(im, null, () => seq !== loadSeq); if (seq !== loadSeq) return; }
     if (needsCamLook(im) && im.lookSrc === 'camera' && !im.lookFitted && im.thumbBlobUrl) { status('比對相機 JPEG 的亮度、白平衡與膚色…'); await fitCameraSettingsLook(im, null, () => seq !== loadSeq); if (seq !== loadSeq) return; }
     if (needsCamLook(im) && im.look) { applyCameraLook(im, im.look); refreshAll(); updateUndoButtons(); if (im.lookSrc === 'camera') camLookToast(im); } // camera settings, or fitted in an earlier session
     else if (needsCamLook(im)) {
@@ -3693,6 +3956,7 @@ async function selectImage(i) {
     if (im.file._preview && !selectImage.prevHint) { selectImage.prevHint = true; toast('這張的原檔不在這台裝置上，看到的是調整後的預覽小圖。開啟原檔就能繼續修。', 7000); }
     $('#finfo').textContent = exifLine(im); $('#finfo').title = $('#finfo').dataset.dims = `${im.fullW}×${im.fullH} · 預覽 ${r.width}×${r.height} · ${(r.timings.total / 1000).toFixed(1)}s`;
     status('');
+    if (r.fallback && !im._fbTold) { im._fbTold = true; toast(`這個 RAW 解不開（${im.file._embWhy}），先顯示檔案裡的相機 JPEG：可以照常調整與匯出，但只有 8 位元，亮部和暗部救不回 RAW 那麼多。`, 12000, { action: { label: '再試一次', fn: () => retryRaw(im) } }); }
     if (im.file._isImage && IS_IOS && /\.jpe?g$/i.test(im.name) && !selectImage.iosHint) { selectImage.iosHint = true; toast('提示：從「照片圖庫」選的照片，iPhone 一律轉成 JPEG 給網頁，RAW 也會被轉。要修 RAW 請按＋選「選擇檔案」。', 8000); }
   } catch (e) { if (seq === loadSeq) { status(''); toast('無法開啟：' + friendlyError(e), 8000); ti.style.display = 'none'; } console.error(e); }
 }
@@ -3707,7 +3971,7 @@ function showInfo() {
   const im = CUR(); const box = $('#infobox'); if (!im) { box.textContent = '尚未開啟照片。'; return; } const m = im.meta || {};
   const sh = m.shutter ? (m.shutter >= 1 ? m.shutter.toFixed(1) + 's' : '1/' + Math.round(1 / m.shutter) + 's') : '';
   const dt = m.timestamp ? new Date(m.timestamp * 1000).toLocaleString() : '';
-  box.innerHTML = `<b>${im.name}</b><br>${[m.make, m.model].filter(Boolean).join(' ')}<br>${m.lens || ''}<br>${[m.focal ? Math.round(m.focal) + 'mm' : '', m.aperture ? 'f/' + m.aperture.toFixed(1) : '', sh, m.iso ? 'ISO ' + Math.round(m.iso) : ''].filter(Boolean).join(' · ')}<br>${dt}<br>${im.fullW ? `尺寸 ${im.fullW}×${im.fullH}` : ''} ${m.kind === 'image' ? '· ' + m.format : m.filters === 9 ? '· X-Trans' : m.filters ? '· Bayer' : m.colors === 3 ? '· 線性 DNG' : ''}<br><span style="font-size:11px">檔案大小 ${(im.file.size / 1048576).toFixed(1)} MB${m.colorMatrix === 'rawspeed' ? ' · 色彩矩陣：rawspeed（LibRaw 未收錄此機型）' : m.colorMatrix === 'none' ? ' · 沒有色彩矩陣' : ''}${im.camSettings ? ` · 相機設定：${im.camSettings.pc || ''}${im.camSettings.pcBase ? '（' + im.camSettings.pcBase + '）' : ''}` : ''}${im.lookInfo && im.lookSrc !== 'camera' ? ` · 相機色調比對 ${(im.lookInfo.ms / 1000).toFixed(1)} 秒${im.lookInfo.cut ? '（時間不足，提前結束）' : ''}${im.lookInfo.aligned ? '' : '（與 JPEG 對不齊，只比對整體）'}` : ''}</span>`;
+  box.innerHTML = `<b>${im.name}</b><br>${[m.make, m.model].filter(Boolean).join(' ')}<br>${m.lens || ''}<br>${[m.focal ? Math.round(m.focal) + 'mm' : '', m.aperture ? 'f/' + m.aperture.toFixed(1) : '', sh, m.iso ? 'ISO ' + Math.round(m.iso) : ''].filter(Boolean).join(' · ')}<br>${dt}<br>${im.fullW ? `尺寸 ${im.fullW}×${im.fullH}` : ''} ${m.kind === 'image' ? '· ' + m.format : m.filters === 9 ? '· X-Trans' : m.filters ? '· Bayer' : m.colors === 3 ? '· 線性 DNG' : ''}${im.file._emb ? '<br><b>RAW 解不開，顯示的是檔案裡的相機 JPEG</b>' : ''}<br><span style="font-size:11px">檔案大小 ${(im.file.size / 1048576).toFixed(1)} MB${m.colorMatrix === 'rawspeed' ? ' · 色彩矩陣：rawspeed（LibRaw 未收錄此機型）' : m.colorMatrix === 'none' ? ' · 沒有色彩矩陣' : ''}${im.camSettings ? ` · 相機設定：${im.camSettings.pc || ''}${im.camSettings.pcBase ? '（' + im.camSettings.pcBase + '）' : ''}` : ''}${im.lookInfo && im.lookSrc !== 'camera' ? ` · 相機色調比對 ${(im.lookInfo.ms / 1000).toFixed(1)} 秒${im.lookInfo.cut ? '（時間不足，提前結束）' : ''}${im.lookInfo.aligned ? '' : '（與 JPEG 對不齊，只比對整體）'}` : ''}</span>`;
 }
 
 // ---------- settings json / clipboard ----------
@@ -4042,6 +4306,8 @@ async function exportImage(im, o, prog) {
   else if (target <= longEdge / 2) { prog('解碼（半尺寸）…', 0.02); const r = await decodeFile(im.file, { half: true }, m => prog(m, 0.05)); src = { data: r.data, w: r.width, h: r.height, scale: r.scale || 2 }; if (im.meta) noteCameraSettings(im, r.camSettings); else await takeDecodeMeta(im, r); }
   else { prog('全解析度解碼，請稍候…', 0.02); const q = o.demosaic === 'auto' ? undefined : +o.demosaic; const r = await decodeFile(im.file, { half: false, quality: q }, m => prog(m, 0.05)); src = { data: r.data, w: r.width, h: r.height, scale: 1 }; if (im.meta) noteCameraSettings(im, r.camSettings); else await takeDecodeMeta(im, r); } // a photo that came back from the App's store and was never looked at has no metadata yet
   if (state.cancelExport) return null;
+  if (im.file._emb) tookFallback(im); // the RAW could not be decoded: the camera JPEG is exported, with the edits made on it
+  if (params.lens.auto && params.lens.jpeg !== false && im.lensJ === undefined && wantsLensJ(im)) { prog('比對相機 JPEG 的鏡頭校正…', 0.055); await ensureLensJ(im, src); }
   if (needsCamLook(im) && im.lookSrc === 'camera' && !im.lookFitted) { prog('比對相機 JPEG 的亮度、白平衡與膚色…', 0.06); await fitCameraSettingsLook(im, src); }
   if (needsCamLook(im) && im.look) { applyCameraLook(im, im.look); params = im.params; }
   else if (needsCamLook(im)) { prog('比對相機 JPEG 的色調…', 0.06); const vals = await fitCameraLook(im, src); if (vals) { takeLut(im, vals); applyCameraLook(im, vals); saveLook(im); } params = im.params; }
@@ -4072,7 +4338,7 @@ async function exportImage(im, o, prog) {
 }
 
 // ---------- boot ----------
-window.__dbg = { runSkinAI, openLightTable, importPresetFiles, lrSettingsFromText, presetFromLightroom, userPresets, applyPreset, aiBlemish, findFaces, aiRetouch, aiLightBeam, styleToAll, refStyle, locateReference, referenceTarget, geoFromRef, curveFromPairs, cdfCurve, fitCamLUTCV, lutAt, matchStyle, styleStats, applyReference, refLuts, lutFor, saveRefLut, loadRefLut, migrateGlow, lookFromCameraSettings, lensfunFor, lensfunDB, alignJpeg, warpJpeg, fitCamLUT, cellRGB, fitCameraLook, lookStats, LOOK_KEYS, needsCamLook, clearCameraLook, hslBandW, startingParams, activeMask, smartAlpha, upgradeSubjectMask, AI, syncBrush, solveUpright, findVP, computeUpright, autoStraighten, detectSegments, uprightImage, levelAngle, horizonAngle, perspPx, mapPt, isoToCanvas, healUI, addSpotAt, detectDust, applySpotsToBuffer, refreshSpotSource, autoTone, profileParams, PROFILES, displayedColorAt, pickColorAt, curveLUTFor, calibMatrix, wbFromRGB, autoWB, histLabel, pasteSettings, COPY_GROUPS, FILM_LUTS: typeof FILM_LUTS !== "undefined" ? FILM_LUTS : null, decodeFilmLUT, loadFilmLUTs, images, state, clone, defaultsFor, applyPreset, CurveEditor, schedulePresetThumbs, get renderer() { return renderer; }, get cur() { return CUR(); }, selectTab, setParam, commit, geometry, requestRender, exportImage, applyPresetUI, PRESETS, selectImage, undo, redo, refreshAll, updateHistogram, curveEd, decodeFile, addMask, activeMask, selectMask, strokeStart, strokeMove, isoToCanvas, canvasToIso, maskDrag, BR, uniformsFromParams, buildLensTable, get view() { return view; } };
+window.__dbg = { fitLensFromJpeg, jlEstimate, jlWarp, lumPlane, halfPlane, lensHas, wantsLensJ, ensureLensJ, lookLines, embeddedJpeg, jpegSpan, retryRaw, runSkinAI, openLightTable, importPresetFiles, lrSettingsFromText, presetFromLightroom, userPresets, applyPreset, aiBlemish, findFaces, aiRetouch, aiLightBeam, styleToAll, refStyle, locateReference, referenceTarget, geoFromRef, curveFromPairs, cdfCurve, fitCamLUTCV, lutAt, matchStyle, styleStats, applyReference, refLuts, lutFor, saveRefLut, loadRefLut, migrateGlow, lookFromCameraSettings, lensfunFor, lensfunDB, alignJpeg, warpJpeg, fitCamLUT, cellRGB, fitCameraLook, lookStats, LOOK_KEYS, needsCamLook, clearCameraLook, hslBandW, startingParams, activeMask, smartAlpha, upgradeSubjectMask, AI, syncBrush, solveUpright, findVP, computeUpright, autoStraighten, detectSegments, uprightImage, levelAngle, horizonAngle, perspPx, mapPt, isoToCanvas, healUI, addSpotAt, detectDust, applySpotsToBuffer, refreshSpotSource, autoTone, profileParams, PROFILES, displayedColorAt, pickColorAt, curveLUTFor, calibMatrix, wbFromRGB, autoWB, histLabel, pasteSettings, COPY_GROUPS, FILM_LUTS: typeof FILM_LUTS !== "undefined" ? FILM_LUTS : null, decodeFilmLUT, loadFilmLUTs, images, state, clone, defaultsFor, applyPreset, CurveEditor, schedulePresetThumbs, get renderer() { return renderer; }, get cur() { return CUR(); }, selectTab, setParam, commit, geometry, requestRender, exportImage, applyPresetUI, PRESETS, selectImage, undo, redo, refreshAll, updateHistogram, curveEd, decodeFile, addMask, activeMask, selectMask, strokeStart, strokeMove, isoToCanvas, canvasToIso, maskDrag, BR, uniformsFromParams, buildLensTable, get view() { return view; } };
 buildPanels(); initDesignUI(); fitCanvas();
 if (location.protocol.startsWith('http') && 'serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => { });
 (async () => {

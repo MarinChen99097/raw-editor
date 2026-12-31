@@ -26,8 +26,9 @@ const DEFAULTS = ({
   geo: { rot: 0, flipH: false, flipV: false, angle: 0, crop: { x: 0, y: 0, w: 1, h: 1 }, aspect: 'free',
     // perspective transform (vertical, horizontal, rotate, aspect, scale %, offset), Upright homography (row-major 3x3) and Constrain Crop
     tr: { v: 0, h: 0, rot: 0, asp: 0, scale: 100, ox: 0, oy: 0 }, upright: null, uprightMode: 'off', constrain: true },
-  // lens correction: auto = use the camera's embedded profile (Sony / Fujifilm / DNG); amounts in %
-  lens: { auto: true, dist: 100, vig: 100, ca: true, manDist: 0, manVig: 0, caR: 0, caB: 0, defringe: 0 },
+  // lens correction: auto = use the camera's embedded profile (Sony / Fujifilm / DNG) or lensfun; amounts in %;
+  // jpeg = where the profile has no distortion data, follow what the camera did to its own JPEG (fitLensFromJpeg)
+  lens: { auto: true, dist: 100, vig: 100, ca: true, jpeg: true, manDist: 0, manVig: 0, caR: 0, caB: 0, defringe: 0 },
   // film emulation LUT (see filmluts.js): id '' = none, amount in %
   film: { id: '', amount: 100 },
   // local adjustments: [{id, type:'linear'|'radial'|'brush', ...geometry, adj:{...}, invert, lumLo, lumHi, opacity}]
